@@ -49,9 +49,12 @@ Backward (ms, RTX 3090, with D, z and dt_bias; `benchmarks/bench_bwd.py`):
 | config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd |
 | --- | --- | --- | --- | --- |
 | B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 |
-| B4 L2048 H32 P64 N128 Q128 | **1.19** | 2.06 | **1.86** | 3.04 |
-| B2 L4096 H32 P64 N128 Q256 | **1.33** | 2.06 | **2.06** | 2.94 |
-| B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.09 | **1.24** | 2.70 |
+| B4 L2048 H32 P64 N128 Q128 | **1.16** | 2.06 | **1.83** | 3.04 |
+| B2 L4096 H32 P64 N128 Q256 | **1.29** | 2.06 | **2.01** | 2.94 |
+| B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.08 | **1.23** | 2.70 |
+
+`dx_bwd` runs single-buffered with `.minnctapersm 4`: like `chunk_scan`, it is latency-bound, and the
+occupancy gain beats double-buffering (209 → 165 µs at Q128, about 80% of its DRAM floor).
 
 Gradient error against the fp32 reference is the same as Triton's (≈3e-3 relative, from bf16
 operands), except dD (≈1e-3; Triton keeps it in fp32).

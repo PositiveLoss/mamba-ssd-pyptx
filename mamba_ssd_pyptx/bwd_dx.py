@@ -9,6 +9,10 @@ Gn = dL/d state leaving the chunk, like chunk_scan's C @ states^T); part 2
 walks the i-blocks at or below the diagonal, builds the M tile in SMEM as
 bf16 [i][j] and feeds it to the tensor cores transposed (``ldmatrix.trans``)
 against the dy rows of that block.
+
+Defaults (RTX 3090): part 1 single-buffered (18 KB SMEM) with ptxas asked for
+4 CTAs/SM. The kernel is latency-bound, so occupancy beats double-buffering
+(209 -> 165 us at B4 L2048 H32 Q128).
 """
 from __future__ import annotations
 
@@ -25,7 +29,7 @@ THREADS = 128
 
 @functools.lru_cache(maxsize=None)
 def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has_D: bool,
-                 min_ctas: int = 3):
+                 stages: int = 1, min_ctas: int = 4):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
     HPG = H // G
@@ -35,7 +39,8 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
     S = smem_stride(64)
     TILE = 64 * S
     SF = 64 * 4 + 16
-    SMEM = max(4 * TILE, 64 * SF)
+    assert stages in (1, 2)
+    SMEM = max(2 * stages * TILE, 2 * TILE, 64 * SF)
 
     in_specs = [Tile(Bz, L, H, P, bf16), Tile(Bz, L, G, N, bf16), Tile(Bz, NC, H, P, N, bf16),
                 Tile(Bz, NC, G, Q, Q, f32), Tile(Bz, H, NC, Q, f32), Tile(Bz, H, NC, Q, f32)]
@@ -87,19 +92,25 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
         load_B = cp_async_tile(gaddr(pB, ((bc * Q + (jb << 6)) * G + g) * N, 2), s0, rows=64,
                                row_bytes=128, g_row_bytes=G * N * 2, s_stride=S, tid=tid,
                                nthreads=THREADS)
-        load_G = cp_async_tile(gaddr(pGn, ((bc * H + h) * P + (pb << 6)) * N, 2), s0 + 2 * TILE,
+        load_G = cp_async_tile(gaddr(pGn, ((bc * H + h) * P + (pb << 6)) * N, 2), s0 + stages * TILE,
                                rows=64, row_bytes=128, g_row_bytes=N * 2, s_stride=S, tid=tid,
                                nthreads=THREADS)
         a_lane = (warp << 4) * S + ldsm_lane_offset(lane, S, "a_mk")
-        a_addr = [s0 + (a_lane + s * TILE) for s in range(2)]
+        a_addr = [s0 + (a_lane + s * TILE) for s in range(stages)]
         bnk = ldsm_lane_offset(lane, S, "b_nk")
-        b_addr = [s0 + (bnk + (2 + s) * TILE) for s in range(2)]
+        b_addr = [s0 + (bnk + (stages + s) * TILE) for s in range(stages)]
         load_B(0, 0)
         load_G(0, 0)
         ptx.cp.async_.commit_group()
         for kb in range(NB):
-            st = kb & 1
-            if kb + 1 < NB:
+            st = kb & 1 if stages == 2 else 0
+            if stages == 1:
+                if kb > 0:                     # the previous GEMM is done (trailing bar.sync)
+                    load_B(kb * 128, 0)
+                    load_G(kb * 128, 0)
+                    ptx.cp.async_.commit_group()
+                ptx.cp.async_.wait_group(0)
+            elif kb + 1 < NB:
                 load_B((kb + 1) * 128, (1 - st) * TILE)
                 load_G((kb + 1) * 128, (1 - st) * TILE)
                 ptx.cp.async_.commit_group()
