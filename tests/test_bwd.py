@@ -40,14 +40,18 @@ def _setup(shape, seed=0, **opts):
     return t, kw, im, dy, dfin
 
 
+@pytest.mark.parametrize("variant", [{}, {"nt": 32}, {"xb": 2, "min_ctas": 0}, {"xb": 1, "min_ctas": 2}],
+                         ids=["default", "nt32", "xb2", "xb1"])
 @pytest.mark.parametrize("dfinal", [False, True])
 @pytest.mark.parametrize("shape", SHAPES, ids=ids)
-def test_state_passing_bwd(shape, dfinal):
+def test_state_passing_bwd(shape, dfinal, variant):
     Bz, L, H, P, G, N, Q = shape
     t, _, im, dy, dfin = _setup(shape)
     a, prev = im["dA_cumsum"], im["states"]
     ddA = torch.zeros_like(a)
-    Gn, dinit = build_state_passing_bwd(Bz, L, H, P, G, N, Q, has_dfinal=dfinal)(
+    if variant.get("xb") == 2 and Q == 256:
+        pytest.skip("two Q=256 dy buffers exceed the 99 KB shared-memory limit")
+    Gn, dinit = build_state_passing_bwd(Bz, L, H, P, G, N, Q, has_dfinal=dfinal, **variant)(
         t["C"], dy, a, prev, *([dfin] if dfinal else []), ddA)
     Gr, dir_, dlr = RB.state_passing_bwd_ref(dy, t["C"], a, prev, dfin if dfinal else None)
     assert rel_err(Gn, Gr) < 5e-3 and rel_err(dinit, dir_) < 5e-3

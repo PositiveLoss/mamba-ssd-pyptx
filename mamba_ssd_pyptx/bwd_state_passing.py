@@ -39,18 +39,38 @@ THREADS = 128
 
 @functools.cache
 def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
-                            has_dfinal: bool, min_ctas: int = 0):
+                            has_dfinal: bool, nt: int = 64, xb: int | None = None,
+                            min_ctas: int | None = None):
+    """``nt``: n-width of a CTA's state tile (32 doubles the CTAs but re-reads dy more;
+    slower on the shapes measured). ``xb``: dy buffers; ``min_ctas``: ptxas occupancy hint.
+
+    Defaults (RTX 3090): for Q >= 128 a single dy buffer and 2 CTAs/SM (the kernel is
+    latency-bound and one 64 KB CTA per SM left it idle: 180 -> 161 us at B4 L2048 H32
+    N128 Q128). At Q = 64 the double-buffered single-CTA layout stays faster.
+    """
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
     HPG = H // G
-    NB = N // 64
-    S = smem_stride(64)
+    assert nt in (32, 64) and N % nt == 0
+    NT = nt                                  # n-width of a CTA's state tile
+    NB = N // NT
+    NFR = NT // 8                            # n8 fragments per warp
+    S = smem_stride(64)                      # dy tile rows (64 p)
+    SC = smem_stride(NT)                     # C tile / staging tile rows (NT n)
     TILE = Q * S
-    XB = 2 if 3 * TILE + 64 * S <= 99 * 1024 else 1
+    CTILE = Q * SC
+    if xb is None:
+        xb = 1 if Q >= 128 else (2 if 2 * TILE + CTILE + 64 * SC <= 99 * 1024 else 1)
+    if min_ctas is None:
+        min_ctas = 2 if Q >= 128 else 0
+    XB = xb
     SX, SB = 0, XB * TILE
-    SP = SB + TILE
-    SMEM = SP + 64 * S
-    NP = Q // 16
+    SP = SB + CTILE
+    SMEM = SP + 64 * SC
+    CPR = NT // 8                            # 16-byte chunks per C / staging row
+    RPP = THREADS // CPR                     # rows per pass
+    NP = Q // RPP                            # C-tile passes per thread
+    SPP = 64 // RPP                          # staging-tile passes per thread
 
     in_specs = [Tile(Bz, L, G, N, bf16), Tile(Bz, L, H, P, bf16), Tile(Bz, H, NC, Q, f32),
                 Tile(Bz, NC, H, P, N, bf16)]
@@ -78,12 +98,12 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
         g = udiv(h, HPG)
         s0 = smem.base()
 
-        mm = WarpMma(nfrag=8)
+        mm = WarpMma(nfrag=NFR)
         p0 = (pb << 6) + (warp << 4) + gid
-        frag_elem = (b * H + h) * P * N + p0 * N + (nb << 6) + (tig << 1)
+        frag_elem = (b * H + h) * P * N + p0 * N + nb * NT + (tig << 1)
         if dfinal is not None:
             g_df = gaddr(pdf, frag_elem, 4)
-            for nf in range(8):
+            for nf in range(NFR):
                 for half in range(2):
                     off = half * 8 * N * 4 + nf * 32
                     ptx.inst.ld.global_.v2.f32([mm.acc[4 * nf + 2 * half], mm.acc[4 * nf + 2 * half + 1]],
@@ -94,28 +114,28 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
         load_dy = cp_async_tile(gaddr(pdy, ((b * L + cl * Q) * H + h) * P + (pb << 6), 2), s0 + SX,
                                 rows=Q, row_bytes=128, g_row_bytes=H * P * 2, s_stride=S, tid=tid,
                                 nthreads=THREADS)
-        row = tid >> 3
-        chunk = tid & 7
-        gC = gaddr(pC, ((b * L + cl * Q + row) * G + g) * N + (nb << 6) + (chunk << 3), 2)
+        row = tid >> (CPR.bit_length() - 1)
+        chunk = tid & (CPR - 1)
+        gC = gaddr(pC, ((b * L + cl * Q + row) * G + g) * N + nb * NT + (chunk << 3), 2)
         csc0 = (b * H + h) * NC * Q + cl * Q
         g_cs = gaddr(pcs, csc0 + row, 4)
         g_last = gaddr(pcs, csc0 + (Q - 1), 4)
         g_dda = gaddr(pdda, csc0 + (Q - 1), 4)
-        s_C = s0 + (SB + row * S + (chunk << 4))
-        st_elem = ((b * NC + cl) * H + h) * P * N + ((pb << 6) + row) * N + (nb << 6) + (chunk << 3)
+        s_C = s0 + (SB + row * SC + (chunk << 4))
+        st_elem = ((b * NC + cl) * H + h) * P * N + ((pb << 6) + row) * N + nb * NT + (chunk << 3)
         g_Gn = gaddr(pGn, st_elem, 2)
         # s_c in the mma fragment layout (the dot uses the f32 accumulators)
-        g_prev = gaddr(pprev, ((b * NC + cl) * H + h) * P * N + p0 * N + (nb << 6) + (tig << 1), 2)
-        s_P_rd = s0 + (SP + row * S + (chunk << 4))
-        s_P_wr = s0 + (SP + ((warp << 4) + gid) * S + (tig << 2))
+        g_prev = gaddr(pprev, ((b * NC + cl) * H + h) * P * N + p0 * N + nb * NT + (tig << 1), 2)
+        s_P_rd = s0 + (SP + row * SC + (chunk << 4))
+        s_P_wr = s0 + (SP + ((warp << 4) + gid) * SC + (tig << 2))
 
         a_lane = (warp << 5) + ldsm_lane_offset(lane, S, "a_km")
-        a_addr = [s0 + (a_lane + SX + xb * TILE) for xb in range(XB)]
-        b_addr = s0 + (SB + ldsm_lane_offset(lane, S, "b_kn"))
+        a_addr = [s0 + (a_lane + SX + i * TILE) for i in range(XB)]
+        b_addr = s0 + (SB + ldsm_lane_offset(lane, SC, "b_kn"))
 
         raw = [reg.array(b32, 4) for _ in range(NP)]
         csv = reg.array(f32, NP)
-        sv = reg.array(b32, 16)                   # s_c, bf16 pairs in the fragment layout
+        sv = reg.array(b32, 2 * NFR)              # s_c, bf16 pairs in the fragment layout
         last = reg.scalar(f32)
         packed = reg.array(b32, 4)
         w = reg.scalar(f32)
@@ -131,11 +151,11 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
         def load_regs(p=None):
             ptx.inst.ld.global_.f32(last, ptx.addr(g_last), pred=p)
             for pss in range(NP):
-                r_off = pss * 16
+                r_off = pss * RPP
                 ptx.inst.ld.global_.v4.b32([raw[pss][i] for i in range(4)],
                                            ptx.addr(gC, r_off * G * N * 2) if pss else ptx.addr(gC), pred=p)
                 ptx.inst.ld.global_.f32(csv[pss], ptx.addr(g_cs, r_off * 4) if pss else ptx.addr(g_cs), pred=p)
-            for nf in range(8):
+            for nf in range(NFR):
                 for half in range(2):
                     go = half * 8 * N * 2 + nf * 16
                     ptx.inst.ld.global_.b32(sv[2 * nf + half], ptx.addr(g_prev, go) if go else ptx.addr(g_prev),
@@ -156,10 +176,10 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
         def one_chunk(xb: int):
             ptx.inst.setp.lt.u32(have, c_next, NC)
             # (a) bf16(G) -> staging tile
-            for nf in range(8):
+            for nf in range(NFR):
                 for half in range(2):
                     ptx.inst.cvt.rn.bf16x2.f32(pk, mm.acc[4 * nf + 2 * half + 1], mm.acc[4 * nf + 2 * half])
-                    off = half * 8 * S + nf * 16
+                    off = half * 8 * SC + nf * 16
                     ptx.inst.st.shared.b32(ptx.addr(s_P_wr, off) if off else ptx.addr(s_P_wr), pk)
             # (b) C tile scaled by exp(a_t)
             for pss in range(NP):
@@ -170,17 +190,17 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
                     ptx.inst.mul.f32(lo, lo, w)
                     ptx.inst.mul.f32(hi, hi, w)
                     ptx.inst.cvt.rn.bf16x2.f32(packed[i], hi, lo)
-                r_off = pss * 16
-                ptx.inst.st.shared.v4.b32(ptx.addr(s_C, r_off * S) if pss else ptx.addr(s_C),
+                r_off = pss * RPP
+                ptx.inst.st.shared.v4.b32(ptx.addr(s_C, r_off * SC) if pss else ptx.addr(s_C),
                                           [packed[i] for i in range(4)])
             # (c) G *= exp(last)
             ptx.inst.mul.f32(dec, last, fimm(LOG2E))
             ptx.inst.ex2.approx.ftz.f32(dec, dec)
-            for i in range(32):
+            for i in range(4 * NFR):
                 ptx.inst.mul.f32(mm.acc[i], mm.acc[i], dec)
             # exp(last) <G, s_c>, on the (already scaled) f32 accumulators
             ptx.inst.mov.f32(dot, fimm(0.0))
-            for nf in range(8):
+            for nf in range(NFR):
                 for half in range(2):
                     sl, sh = bf16x2_to_f32(sv[2 * nf + half])
                     ptx.inst.fma.rn.f32(dot, mm.acc[4 * nf + 2 * half], sl, dot)
@@ -189,11 +209,11 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
             ptx.inst.red.global_.add.f32(ptx.addr(g_dda), dot, pred=lane0)
             ptx.bar.sync(0)
             # (d) Gn[c] = staged bf16(G)
-            for pss in range(4):
-                so = pss * 16 * S
+            for pss in range(SPP):
+                so = pss * RPP * SC
                 ptx.inst.ld.shared.v4.b32([stv[i] for i in range(4)],
                                           ptx.addr(s_P_rd, so) if so else ptx.addr(s_P_rd))
-                go = pss * 16 * N * 2
+                go = pss * RPP * N * 2
                 ptx.inst.st.global_.v4.b32(ptx.addr(g_Gn, go) if go else ptx.addr(g_Gn),
                                            [stv[i] for i in range(4)])
             # (e) prefetch chunk c-1 (sv / raw / csv / last are free now)
@@ -204,7 +224,7 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
             ptx.cp.async_.wait_group(1 if XB == 2 else 0)
             ptx.bar.sync(0)
             # (f) G += dy^T @ (exp(a) * C)
-            mm.gemm(a_addr[xb], "a_km", S, b_addr, "b_kn", S, ksteps=NP)
+            mm.gemm(a_addr[xb], "a_km", S, b_addr, "b_kn", SC, ksteps=Q // 16)
             ptx.bar.sync(0)
             if XB == 1:
                 load_dy(0, 0, pred=have)
@@ -225,7 +245,7 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
                 one_chunk(0)
 
         g_di = gaddr(pdinit, frag_elem, 4)
-        for nf in range(8):
+        for nf in range(NFR):
             for half in range(2):
                 off = half * 8 * N * 4 + nf * 32
                 ptx.inst.st.global_.v2.f32(ptx.addr(g_di, off) if off else ptx.addr(g_di),

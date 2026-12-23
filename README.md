@@ -49,7 +49,7 @@ Backward (ms, RTX 3090, with D, z and dt_bias; `benchmarks/bench_bwd.py`):
 | config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd |
 | --- | --- | --- | --- | --- |
 | B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 |
-| B4 L2048 H32 P64 N128 Q128 | **1.16** | 2.06 | **1.83** | 3.04 |
+| B4 L2048 H32 P64 N128 Q128 | **1.14** | 2.06 | **1.81** | 3.04 |
 | B2 L4096 H32 P64 N128 Q256 | **1.29** | 2.06 | **2.01** | 2.94 |
 | B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.08 | **1.23** | 2.70 |
 
