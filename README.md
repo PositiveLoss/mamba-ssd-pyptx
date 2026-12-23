@@ -4,6 +4,8 @@ Mamba-2 SSD (`mamba_chunk_scan_combined`), forward and backward, written as hand
 [pyptx](https://pyptx.dev) kernels for Ampere-class GPUs (`cp.async` + `ldmatrix` + `mma.sync`,
 `arch="auto"`; developed on an RTX 3090 / sm_86).
 
+![Mamba-2 SSD: the five forward kernels and the chunked block decomposition of y = M x](docs/ssd.svg)
+
 ## Install
 
 Straight from GitHub (needs an NVIDIA GPU, sm_80 or newer, and a CUDA build of PyTorch):

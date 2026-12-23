@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 660" width="1060" height="660" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+    <style>
+      .box { fill: #f8fafc; stroke: #475569; stroke-width: 1.5; }
+      .t { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .in { font-size: 12px; fill: #64748b; }
+      .m { font-size: 12.5px; fill: #1e293b; }
+      .note { font-size: 11.5px; fill: #64748b; font-style: italic; }
+      .lbl { font-size: 12px; fill: #334155; font-family: ui-monospace, 'DejaVu Sans Mono', Menlo, monospace; }
+      .wire { stroke: #475569; stroke-width: 1.6; fill: none; marker-end: url(#ar); }
+      .h { font-size: 17px; font-weight: 700; fill: #0f172a; }
+      .badge { fill: #334155; }
+      .bt { font-size: 12px; font-weight: 700; fill: #fff; }
+    </style>
+  </defs>
+  <rect width="1060" height="660" fill="#ffffff"/>
+
+  <!-- ===== panel A: kernel pipeline ===== -->
+  <text x="24" y="28" class="h">Forward: five pyptx kernels over chunks of Q tokens</text>
+
+  <!-- fused 3+4 -->
+  <rect x="426" y="72" width="238" height="232" rx="12" fill="none" stroke="#7c3aed" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <text x="436" y="66" class="note" fill="#7c3aed" style="fill:#7c3aed">fused by default: chunk_state_passing</text>
+
+  <!-- stage 1 -->
+  <rect x="140" y="82" width="230" height="80" rx="9" class="box"/>
+  <circle cx="160" cy="102" r="11" class="badge"/><text x="160" y="106" text-anchor="middle" class="bt">1</text>
+  <text x="178" y="107" class="t">chunk_cumsum</text>
+  <text x="152" y="128" class="in">in: dt, dt_bias, A</text>
+  <text x="152" y="149" class="m">dt′ = softplus(dt+b);  a = cumsum(dt′A)</text>
+
+  <!-- stage 2 -->
+  <rect x="140" y="212" width="230" height="80" rx="9" class="box"/>
+  <circle cx="160" cy="232" r="11" class="badge"/><text x="160" y="236" text-anchor="middle" class="bt">2</text>
+  <text x="178" y="237" class="t">bmm_chunk</text>
+  <text x="358" y="236" text-anchor="end" class="note">fuse_cb skips it</text>
+  <text x="152" y="258" class="in">in: C, B</text>
+  <text x="152" y="279" class="m">CB = C Bᵀ per chunk</text>
+
+  <!-- stage 3 -->
+  <rect x="434" y="82" width="222" height="80" rx="9" class="box"/>
+  <circle cx="454" cy="102" r="11" class="badge"/><text x="454" y="106" text-anchor="middle" class="bt">3</text>
+  <text x="472" y="107" class="t">chunk_state</text>
+  <text x="446" y="128" class="in">in: x, B, dt′, a</text>
+  <text x="446" y="149" class="m">s<tspan baseline-shift="sub" font-size="75%">c</tspan> = Σ<tspan baseline-shift="sub" font-size="75%">t</tspan> exp(a<tspan baseline-shift="sub" font-size="75%">Q</tspan> − a<tspan baseline-shift="sub" font-size="75%">t</tspan>) dt′<tspan baseline-shift="sub" font-size="75%">t</tspan> x<tspan baseline-shift="sub" font-size="75%">t</tspan> B<tspan baseline-shift="sub" font-size="75%">t</tspan>ᵀ</text>
+
+  <!-- stage 4 -->
+  <rect x="434" y="212" width="222" height="80" rx="9" class="box"/>
+  <circle cx="454" cy="232" r="11" class="badge"/><text x="454" y="236" text-anchor="middle" class="bt">4</text>
+  <text x="472" y="237" class="t">state_passing</text>
+  <text x="446" y="258" class="in">in: s<tspan baseline-shift="sub" font-size="75%">c</tspan>, a<tspan baseline-shift="sub" font-size="75%">Q</tspan>, initial_states</text>
+  <text x="446" y="279" class="m">h<tspan baseline-shift="sub" font-size="75%">c</tspan> = exp(a<tspan baseline-shift="sub" font-size="75%">Q</tspan>) h<tspan baseline-shift="sub" font-size="75%">c−1</tspan> + s<tspan baseline-shift="sub" font-size="75%">c</tspan></text>
+
+  <!-- stage 5 -->
+  <rect x="736" y="112" width="236" height="150" rx="9" class="box"/>
+  <circle cx="756" cy="132" r="11" class="badge"/><text x="756" y="136" text-anchor="middle" class="bt">5</text>
+  <text x="774" y="137" class="t">chunk_scan</text>
+  <text x="748" y="158" class="in">in: x, C, CB, h<tspan baseline-shift="sub" font-size="75%">c−1</tspan>, a, D, z</text>
+  <text x="748" y="184" class="m">y = exp(a<tspan baseline-shift="sub" font-size="75%">t</tspan>) C<tspan baseline-shift="sub" font-size="75%">t</tspan> h<tspan baseline-shift="sub" font-size="75%">c−1</tspan></text>
+  <text x="748" y="203" class="m">    + (L ∘ CB) (dt′ x)</text>
+  <text x="748" y="222" class="m">    + D x</text>
+  <text x="748" y="245" class="m">y ← y · silu(z)</text>
+
+  <!-- wires -->
+  <path d="M370,122 L430,122" class="wire"/>
+  <text x="397" y="113" text-anchor="middle" class="lbl" style="font-size:11px">dt′,a</text>
+  <path d="M255,82 L255,50 L830,50 L830,108" class="wire"/>
+  <text x="700" y="44" text-anchor="middle" class="lbl">a = dA_cumsum</text>
+  <path d="M545,162 L545,208" class="wire"/>
+  <text x="553" y="190" class="lbl">states s<tspan baseline-shift="sub" font-size="75%">c</tspan></text>
+  <path d="M656,240 L732,240" class="wire"/>
+  <text x="700" y="231" text-anchor="middle" class="lbl">h<tspan baseline-shift="sub" font-size="75%">c−1</tspan></text>
+  <path d="M545,292 L545,322" class="wire"/>
+  <text x="545" y="338" text-anchor="middle" class="lbl">final_states</text>
+  <path d="M255,292 L255,356 L900,356 L900,266" class="wire"/>
+  <text x="600" y="372" text-anchor="middle" class="lbl">CB</text>
+  <path d="M972,187 L1030,187" class="wire"/>
+  <text x="1036" y="192" class="t">y</text>
+
+  <!-- ===== panel B: matrix view ===== -->
+  <line x1="24" y1="398" x2="1036" y2="398" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="24" y="430" class="h">Why chunks: y = M x with a lower-triangular, semiseparable M</text>
+
+  <g transform="translate(130,458)">
+    <!-- 4x4 chunk grid, 44px blocks -->
+    <g stroke="#ffffff" stroke-width="3">
+      <rect x="0"   y="0"   width="44" height="44" fill="#fcd9a4"/>
+      <rect x="0"   y="44"  width="44" height="44" fill="#bfdbfe"/>
+      <rect x="44"  y="44"  width="44" height="44" fill="#fcd9a4"/>
+      <rect x="0"   y="88"  width="44" height="44" fill="#bfdbfe"/>
+      <rect x="44"  y="88"  width="44" height="44" fill="#bfdbfe"/>
+      <rect x="88"  y="88"  width="44" height="44" fill="#fcd9a4"/>
+      <rect x="0"   y="132" width="44" height="44" fill="#bfdbfe"/>
+      <rect x="44"  y="132" width="44" height="44" fill="#bfdbfe"/>
+      <rect x="88"  y="132" width="44" height="44" fill="#bfdbfe"/>
+      <rect x="132" y="132" width="44" height="44" fill="#fcd9a4"/>
+    </g>
+    <!-- causal mask inside diagonal blocks -->
+    <g fill="#ffffff" opacity="0.85">
+      <path d="M2,2 L42,2 L42,42 z"/><path d="M46,46 L86,46 L86,86 z"/>
+      <path d="M90,90 L130,90 L130,130 z"/><path d="M134,134 L174,134 L174,174 z"/>
+    </g>
+    <rect x="0" y="0" width="176" height="176" fill="none" stroke="#94a3b8" stroke-width="1.2"/>
+    <text x="88" y="196" text-anchor="middle" class="in">input chunk s →</text>
+    <text x="-10" y="88" text-anchor="middle" class="in" transform="rotate(-90,-10,88)">output chunk t →</text>
+    <text x="-78" y="94" class="h">M =</text>
+  </g>
+
+  <g transform="translate(350,470)">
+    <rect x="0" y="0" width="18" height="18" rx="3" fill="#fcd9a4"/>
+    <text x="28" y="14" class="t" style="font-size:14px">Diagonal blocks: inside a chunk</text>
+    <text x="28" y="34" class="m">(L ∘ C Bᵀ)(dt′ x), with L<tspan baseline-shift="sub" font-size="75%">ts</tspan> = exp(a<tspan baseline-shift="sub" font-size="75%">t</tspan> − a<tspan baseline-shift="sub" font-size="75%">s</tspan>) for s ≤ t: a small, causal,</text>
+    <text x="28" y="52" class="m">attention-like product on tensor cores (mma.sync). Stages 2 + 5.</text>
+
+    <rect x="0" y="78" width="18" height="18" rx="3" fill="#bfdbfe"/>
+    <text x="28" y="92" class="t" style="font-size:14px">Off-diagonal blocks: across chunks, low rank</text>
+    <text x="28" y="112" class="m">Never built: each chunk is squeezed into a P×N state s<tspan baseline-shift="sub" font-size="75%">c</tspan> (stage 3), states are</text>
+    <text x="28" y="130" class="m">carried forward by a short recurrence over chunks (4), and applied as</text>
+    <text x="28" y="148" class="m">exp(a<tspan baseline-shift="sub" font-size="75%">t</tspan>) C<tspan baseline-shift="sub" font-size="75%">t</tspan> h<tspan baseline-shift="sub" font-size="75%">c−1</tspan> (5). Cost is linear in sequence length.</text>
+    <text x="0" y="180" class="note">M<tspan baseline-shift="sub" font-size="75%">ts</tspan> = C<tspan baseline-shift="sub" font-size="75%">t</tspan>ᵀ · exp(a<tspan baseline-shift="sub" font-size="75%">t</tspan> − a<tspan baseline-shift="sub" font-size="75%">s</tspan>) · B<tspan baseline-shift="sub" font-size="75%">s</tspan> dt′<tspan baseline-shift="sub" font-size="75%">s</tspan>  (s ≤ t)  ·  the backward runs six more kernels over the same split</text>
+  </g>
+</svg>
