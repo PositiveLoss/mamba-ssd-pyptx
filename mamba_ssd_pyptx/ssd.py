@@ -14,6 +14,7 @@ states; the forward saves its inputs and, with ``z``, the pre-gate output.
 from __future__ import annotations
 
 import math
+from typing import Any, Literal, overload
 
 import torch
 import torch.nn.functional as F
@@ -33,9 +34,28 @@ def _check(cond, msg):
         raise ValueError(msg)
 
 
-def ssd_forward(x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None, initial_states=None,
-                dt_softplus=False, dt_limit=(0.0, float("inf")), fuse_cb=False, fuse_state=True,
-                return_intermediates=False):
+Tensor = torch.Tensor
+Intermediates = dict[str, Any]
+
+
+@overload
+def ssd_forward(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
+                D: Tensor | None = ..., z: Tensor | None = ..., dt_bias: Tensor | None = ...,
+                initial_states: Tensor | None = ..., dt_softplus: bool = ...,
+                dt_limit: tuple[float, float] = ..., fuse_cb: bool = ..., fuse_state: bool = ...,
+                return_intermediates: Literal[False] = ...) -> tuple[Tensor, Tensor]: ...
+@overload
+def ssd_forward(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
+                D: Tensor | None = ..., z: Tensor | None = ..., dt_bias: Tensor | None = ...,
+                initial_states: Tensor | None = ..., dt_softplus: bool = ...,
+                dt_limit: tuple[float, float] = ..., fuse_cb: bool = ..., fuse_state: bool = ...,
+                *, return_intermediates: Literal[True]) -> tuple[Tensor, Tensor, Intermediates]: ...
+def ssd_forward(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
+                D: Tensor | None = None, z: Tensor | None = None, dt_bias: Tensor | None = None,
+                initial_states: Tensor | None = None, dt_softplus: bool = False,
+                dt_limit: tuple[float, float] = (0.0, float("inf")), fuse_cb: bool = False,
+                fuse_state: bool = True, return_intermediates: bool = False
+                ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Intermediates]:
     """Run the five-stage SSD forward pass with the pyptx kernels.
 
     Shapes follow ``mamba_ssm.ops.triton.ssd_combined.mamba_chunk_scan_combined``:
@@ -145,18 +165,21 @@ class _SSDFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dt, A, B, C, D, z, dt_bias, initial_states, chunk_size, dt_softplus,
                 dt_limit, fuse_cb, backward):
-        need_ox = z is not None and backward == "pyptx" and any(ctx.needs_input_grad[:9])
-        res = ssd_forward(x, dt, A, B, C, chunk_size, D=D, z=z, dt_bias=dt_bias,
-                          initial_states=initial_states, dt_softplus=dt_softplus,
-                          dt_limit=dt_limit, fuse_cb=fuse_cb, return_intermediates=need_ox)
-        out, final = res[0], res[1]
-        out_x = res[2]["out_x"] if need_ox else None
+        kw: dict[str, Any] = dict(D=D, z=z, dt_bias=dt_bias, initial_states=initial_states,
+                                  dt_softplus=dt_softplus, dt_limit=dt_limit, fuse_cb=fuse_cb)
+        out_x = None
+        if z is not None and backward == "pyptx" and any(ctx.needs_input_grad[:9]):
+            # the pyptx backward needs the pre-gate output for dz
+            out, final, im = ssd_forward(x, dt, A, B, C, chunk_size, **kw, return_intermediates=True)
+            out_x = im["out_x"]
+        else:
+            out, final = ssd_forward(x, dt, A, B, C, chunk_size, **kw)
         ctx.save_for_backward(x, dt, A, B, C, D, z, dt_bias, initial_states, out_x)
         ctx.cfg = (chunk_size, dt_softplus, dt_limit, backward)
         return out, final
 
     @staticmethod
-    def backward(ctx, dout, dfinal):
+    def backward(ctx, dout, dfinal):  # pyright: ignore[reportIncompatibleMethodOverride]
         *saved, out_x = ctx.saved_tensors
         chunk_size, dt_softplus, dt_limit, backward = ctx.cfg
         names = ("x", "dt", "A", "B", "C", "D", "z", "dt_bias", "initial_states")
@@ -184,14 +207,28 @@ class _SSDFunction(torch.autograd.Function):
                                         [g.to(o.dtype) for o, g in pairs], allow_unused=True)
         it = iter(grads)
         res = [next(it) if (t is not None and t.requires_grad) else None for t in leaves]
-        res = [g.to(t.dtype) if g is not None else None for g, t in zip(res, saved)]
+        res = [g.to(t.dtype) if g is not None else None for g, t in zip(res, saved, strict=True)]
         return (*res, None, None, None, None, None)
 
 
-def mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None,
-                              initial_states=None, dt_softplus=False,
-                              dt_limit=(0.0, float("inf")), return_final_states=False,
-                              fuse_cb=False, backward="pyptx"):
+@overload
+def mamba_chunk_scan_combined(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
+                              D: Tensor | None = ..., z: Tensor | None = ..., dt_bias: Tensor | None = ...,
+                              initial_states: Tensor | None = ..., dt_softplus: bool = ...,
+                              dt_limit: tuple[float, float] = ..., return_final_states: Literal[False] = ...,
+                              fuse_cb: bool = ..., backward: str = ...) -> Tensor: ...
+@overload
+def mamba_chunk_scan_combined(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
+                              D: Tensor | None = ..., z: Tensor | None = ..., dt_bias: Tensor | None = ...,
+                              initial_states: Tensor | None = ..., dt_softplus: bool = ...,
+                              dt_limit: tuple[float, float] = ..., *, return_final_states: Literal[True],
+                              fuse_cb: bool = ..., backward: str = ...) -> tuple[Tensor, Tensor]: ...
+def mamba_chunk_scan_combined(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
+                              D: Tensor | None = None, z: Tensor | None = None, dt_bias: Tensor | None = None,
+                              initial_states: Tensor | None = None, dt_softplus: bool = False,
+                              dt_limit: tuple[float, float] = (0.0, float("inf")),
+                              return_final_states: bool = False, fuse_cb: bool = False,
+                              backward: str = "pyptx") -> Tensor | tuple[Tensor, Tensor]:
     """Drop-in for ``mamba_ssm``'s function of the same name (no seq_idx / cu_seqlens).
 
     ``backward="pyptx"`` (default) runs the pyptx backward kernels;

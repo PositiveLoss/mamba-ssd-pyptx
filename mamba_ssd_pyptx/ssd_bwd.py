@@ -19,6 +19,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+from ._lib import ensure_cuda_context
 from .bmm_chunk import build_bmm_chunk
 from .bwd_dbc import build_dbc_bwd
 from .bwd_dcb import build_dcb_bwd
@@ -27,7 +28,6 @@ from .bwd_elementwise import build_dt_bwd, build_dy_bwd
 from .bwd_state_passing import build_state_passing_bwd
 from .chunk_cumsum import build_chunk_cumsum
 from .chunk_state_passing import build_chunk_state_passing
-from ._lib import ensure_cuda_context
 
 _SMS = None
 
@@ -126,13 +126,17 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
     ddt_raw = kdt(ddA, ddt, dt_out, dtp, A32, *([bias] if bias is not None else []), dA,
                   *([dbias] if dbias is not None else []))
 
-    if D is not None and D.dim() == 1:
-        dD = dD.sum(-1)
-    return dict(
+    grads: dict[str, torch.Tensor | None] = dict(
         x=dx[:, :L].to(x.dtype), dt=ddt_raw[:, :L].to(dt.dtype), A=dA.to(A.dtype),
         B=dB[:, :L].to(B.dtype), C=dC[:, :L].to(C.dtype),
-        D=dD.to(D.dtype) if D is not None else None,
-        z=dz[:, :L].to(z.dtype) if z is not None else None,
-        dt_bias=dbias.to(dt_bias.dtype) if dt_bias is not None else None,
-        initial_states=dinit.to(initial_states.dtype) if initial_states is not None else None,
+        D=None, z=None, dt_bias=None, initial_states=None,
     )
+    if D is not None and dD is not None:
+        grads["D"] = (dD.sum(-1) if D.dim() == 1 else dD).to(D.dtype)
+    if z is not None and dz is not None:
+        grads["z"] = dz[:, :L].to(z.dtype)
+    if dt_bias is not None and dbias is not None:
+        grads["dt_bias"] = dbias.to(dt_bias.dtype)
+    if initial_states is not None:
+        grads["initial_states"] = dinit.to(initial_states.dtype)
+    return grads

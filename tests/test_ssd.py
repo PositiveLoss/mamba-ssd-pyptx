@@ -1,11 +1,10 @@
 """End-to-end: pyptx forward vs fp32 references and vs mamba_ssm's Triton kernels."""
 import pytest
 import torch
+from conftest import make_inputs, rel_err
 
 from mamba_ssd_pyptx import mamba_chunk_scan_combined, ssd_forward, triton_ref
 from mamba_ssd_pyptx import reference as R
-
-from conftest import make_inputs, rel_err
 
 TOL = 1e-2     # bf16 output vs fp32 reference (relative L2)
 
@@ -67,6 +66,7 @@ def test_parity_with_mamba_ssm_triton(case):
     Bz, L, H, P, G, N, Q, opts = case
     t, kw = make_inputs(Bz, L, H, P, G, N, seed=L + 1, **opts)
     out, final = ssd_forward(**t, chunk_size=Q, dt_softplus=True, **kw)
+    assert mamba is not None
     tri, tri_final = mamba.mamba_chunk_scan_combined(**t, chunk_size=Q, dt_softplus=True,
                                                      return_final_states=True, **kw)
     ref, ref_final = R.ssd_ref(**t, chunk_size=Q, dt_softplus=True, **kw)
@@ -92,7 +92,10 @@ def test_autograd_matches_reference():
 
 def test_cuda_graph_replay():
     t, kw = make_inputs(1, 512, 4, 64, 1, 64, D="h", z=True)
-    run = lambda: ssd_forward(**t, chunk_size=64, dt_softplus=True, fuse_cb=True, **kw)[0]
+
+    def run():
+        return ssd_forward(**t, chunk_size=64, dt_softplus=True, fuse_cb=True, **kw)[0]
+
     expected = run().clone()
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())

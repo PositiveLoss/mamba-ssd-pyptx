@@ -1,12 +1,14 @@
 [project]
 name = "mamba-ssd-pyptx"
 version = "0.1.0"
-description = "Mamba-2 SSD forward pass (mamba_chunk_scan_combined) as handwritten pyptx kernels"
+description = "Mamba-2 SSD (mamba_chunk_scan_combined) forward and backward as handwritten pyptx kernels"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Yehor Smoliakov" }]
 dependencies = ["pyptx[torch]==0.1.1", "torch>=2.4", "einops"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ninja", "triton", "packaging"]
+dev = ["pytest", "ninja", "triton", "packaging", "ruff", "pyright"]
 
 [build-system]
 requires = ["setuptools>=64"]
@@ -18,3 +20,50 @@ packages = ["mamba_ssd_pyptx"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["ignore:No spec registered for 'mma.sync"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["third_party"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # import sorting
+    "B",        # bugbear
+    "UP",       # pyupgrade
+    "C4",       # comprehensions
+    "SIM",      # simplifications
+    "RUF",      # ruff-specific
+    "PIE", "PERF", "RET", "ISC",
+]
+
+ignore = [
+    "C408",     # dict(k=v) keyword style is used deliberately for kwargs bundles
+    "RUF059",   # full shape unpacking (Bz, L, H, P = x.shape) documents shapes
+    "SIM108",   # if/else blocks kept where they read better than a ternary
+]
+
+[tool.ruff.lint.per-file-ignores]
+# bench(lambda: ...) calls the lambda immediately; late binding is not an issue there
+"benchmarks/*" = ["B023"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mamba_ssd_pyptx"]
+
+[tool.pyright]
+include = ["mamba_ssd_pyptx", "tests", "benchmarks"]
+exclude = ["third_party", ".venv"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.10"
+typeCheckingMode = "standard"
+# Kernel builders branch at trace time (``if has_z: ... ptr = ...`` then the same
+# ``if has_z:`` later); pyright cannot correlate the two, so this rule is all noise here.
+reportPossiblyUnboundVariable = "none"
+executionEnvironments = [
+    { root = "benchmarks", extraPaths = [".", "benchmarks"], reportPossiblyUnboundVariable = "none" },
+    { root = "tests", extraPaths = [".", "tests"], reportPossiblyUnboundVariable = "none" },
+    { root = "mamba_ssd_pyptx", extraPaths = ["."], reportPossiblyUnboundVariable = "none" },
+]

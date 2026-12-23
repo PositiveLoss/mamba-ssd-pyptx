@@ -17,14 +17,14 @@ import functools
 import math
 
 from pyptx import Tile, kernel, ptx, reg
-from pyptx.types import b32, bf16, f32, pred, u32
+from pyptx.types import b32, bf16, f32, pred
 
-from ._lib import LN2, LOG2E, bf16x2_to_f32, fimm, gaddr, sreg, udiv
+from ._lib import LN2, LOG2E, bf16x2_to_f32, fimm, gaddr, make_entry, sreg
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, rows_per_cta: int):
     """Grid: column groups of 8 (16 bytes) x row slabs. Each thread owns 8 fixed columns."""
     assert has_z or has_D
@@ -64,7 +64,6 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
         outz = reg.array(b32, 4)
         sg = reg.scalar(f32)
         t1 = reg.scalar(f32)
-        a = reg.scalar(f32)
         RB = H * P * 2
 
         for _ in ptx.range_(0, R // U):
@@ -75,11 +74,10 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
             for u in range(U):
                 for i in range(4):
                     dl, dh = bf16x2_to_f32(vals["do"][u][i])
-                    halves = [dl, dh]
                     if has_z:
                         zl, zh = bf16x2_to_f32(vals["z"][u][i])
                         yl, yh = bf16x2_to_f32(vals["ox"][u][i])
-                        res_y, res_z = [], []
+                        res_z = []
                         for d_, z_, y_ in ((dl, zl, yl), (dh, zh, yh)):
                             # s = sigmoid(z); silu = z s; silu' = s (1 + z (1 - s))
                             ptx.inst.mul.f32(sg, z_, fimm(-LOG2E))
@@ -116,20 +114,17 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
 
     names = ["dout"] + (["z", "out_x"] if has_z else []) + (["x", "dD"] if has_D else []) \
         + (["dy", "dz"] if has_z else [])
-    src = (f"def dy_bwd({', '.join(names)}):\n"
-           f"    body({', '.join(n if n in names else 'None' for n in ('dout', 'z', 'out_x', 'x', 'dD', 'dy', 'dz'))})\n")
-    ns = {"body": body}
-    exec(src, ns)
+    entry = make_entry("dy_bwd", ("dout", "z", "out_x", "x", "dD", "dy", "dz"), names, body)
     return kernel(
         in_specs=tuple(in_specs),
         out_specs=out_specs,
         grid=((COLS + THREADS - 1) // THREADS, NR // R, 1),
         block=(THREADS, 1, 1),
         arch="auto",
-    )(ns["dy_bwd"])
+    )(entry)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_dt_bwd(Bz: int, L: int, H: int, Q: int, *, has_bias: bool, softplus: bool,
                  dt_min: float, dt_max: float, L_valid: int):
     assert Q % 32 == 0 and L % Q == 0
@@ -266,14 +261,12 @@ def build_dt_bwd(Bz: int, L: int, H: int, Q: int, *, has_bias: bool, softplus: b
 
     names = ["ddA", "ddt", "dt_out", "dt", "A"] + (["bias"] if has_bias else []) + ["dA"] \
         + (["dbias"] if has_bias else []) + ["ddt_raw"]
-    src = (f"def dt_bwd({', '.join(names)}):\n"
-           f"    body({', '.join(n if n in names else 'None' for n in ('ddA', 'ddt', 'dt_out', 'dt', 'A', 'bias', 'dA', 'dbias', 'ddt_raw'))})\n")
-    ns = {"body": body}
-    exec(src, ns)
+    entry = make_entry("dt_bwd", ("ddA", "ddt", "dt_out", "dt", "A", "bias", "dA", "dbias", "ddt_raw"),
+                       names, body)
     return kernel(
         in_specs=tuple(in_specs),
         out_specs=(Tile(Bz, L, H, f32),),
         grid=(NC, Bz, (H + WARPS - 1) // WARPS),
         block=(32 * WARPS, 1, 1),
         arch="auto",
-    )(ns["dt_bwd"])
+    )(entry)

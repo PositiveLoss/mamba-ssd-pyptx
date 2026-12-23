@@ -36,13 +36,25 @@ import functools
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred, u32
 
-from ._lib import (LOG2E, WarpMma, bf16x2_to_f32, cp_async_tile, fimm, gaddr,
-                   ldsm_lane_offset, smem_stride, silu_, sreg, udiv, zero_fill)
+from ._lib import (
+    LOG2E,
+    WarpMma,
+    bf16x2_to_f32,
+    cp_async_tile,
+    fimm,
+    gaddr,
+    ldsm_lane_offset,
+    silu_,
+    smem_stride,
+    sreg,
+    udiv,
+    zero_fill,
+)
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_chunk_scan(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
                      has_D: bool, has_z: bool, fuse_cb: bool = False, stages: int | None = None,
                      store_out_x: bool = True, min_ctas: int | None = None,
@@ -91,7 +103,7 @@ def build_chunk_scan(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
         ptrs = ptx.global_ptrs(*[t for t in (cb_or_B, x, dt, dA_cs, C, states, Dt, z, out, out_x)
                                  if t is not None])
         it = iter(ptrs)
-        p_cb = next(it); px = next(it); pdt = next(it); pcs = next(it); pC = next(it); pst = next(it)
+        p_cb, px, pdt, pcs, pC, pst = (next(it) for _ in range(6))
         pD = next(it) if Dt is not None else None
         pz = next(it) if z is not None else None
         pout = next(it)
@@ -391,7 +403,10 @@ def _make_entry(name, names, body):
     each optional-input combination needs its own signature.
     """
     src = f"def {name}({', '.join(names)}):\n"
-    opt = lambda n: n if n in names else "None"
+
+    def opt(n):
+        return n if n in names else "None"
+
     src += (f"    _body({names[0]}, x, dt, dA_cs, C, states, {opt('D')}, {opt('z')}, out, "
             f"{opt('out_x')})\n")
     ns = {"_body": body}

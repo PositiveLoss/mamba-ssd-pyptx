@@ -18,13 +18,13 @@ import functools
 from pyptx import Tile, kernel, ptx, reg
 from pyptx.types import b32, b64, bf16, f32
 
-from ._lib import LOG2E, fimm, gaddr, sreg, zero_fill
+from ._lib import LOG2E, fimm, gaddr, make_entry, sreg, zero_fill
 
 THREADS = 128
 VEC = 4
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_state_passing(Bz: int, NC: int, H: int, D: int, Q: int, *, has_init: bool):
     """``D`` is the flattened state size headdim * dstate."""
     assert D % (THREADS * VEC) == 0
@@ -94,12 +94,8 @@ def build_state_passing(Bz: int, NC: int, H: int, D: int, Q: int, *, has_init: b
                                    [acc[i] for i in range(VEC)])
         ptx.ret()
 
-    if has_init:
-        def state_passing_fwd(st_in, dA_cs, init, st_out, final):
-            body(st_in, dA_cs, init, st_out, final)
-    else:
-        def state_passing_fwd(st_in, dA_cs, st_out, final):
-            body(st_in, dA_cs, None, st_out, final)
+    params = ("st_in", "dA_cs", "init", "st_out", "final")
+    fn = make_entry("state_passing_fwd", params, [n for n in params if n != "init" or has_init], body)
 
     return kernel(
         in_specs=tuple(in_specs),
@@ -107,4 +103,4 @@ def build_state_passing(Bz: int, NC: int, H: int, D: int, Q: int, *, has_init: b
         grid=(D // (THREADS * VEC), H, Bz),
         block=(THREADS, 1, 1),
         arch="auto",
-    )(state_passing_fwd)
+    )(fn)

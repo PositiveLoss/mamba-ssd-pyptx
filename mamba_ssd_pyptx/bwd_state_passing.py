@@ -20,13 +20,24 @@ import functools
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred, u32
 
-from ._lib import (LOG2E, WarpMma, bf16x2_to_f32, cp_async_tile, fimm, gaddr,
-                   ldsm_lane_offset, smem_stride, sreg, udiv)
+from ._lib import (
+    LOG2E,
+    WarpMma,
+    bf16x2_to_f32,
+    cp_async_tile,
+    fimm,
+    gaddr,
+    ldsm_lane_offset,
+    make_entry,
+    smem_stride,
+    sreg,
+    udiv,
+)
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
                             has_dfinal: bool, min_ctas: int = 0):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
@@ -221,12 +232,8 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
                                            [mm.acc[4 * nf + 2 * half], mm.acc[4 * nf + 2 * half + 1]])
         ptx.ret()
 
-    if has_dfinal:
-        def state_passing_bwd(C, dy, dA_cs, prev, dfinal, ddA, Gn, dinit):
-            body(C, dy, dA_cs, prev, dfinal, ddA, Gn, dinit)
-    else:
-        def state_passing_bwd(C, dy, dA_cs, prev, ddA, Gn, dinit):
-            body(C, dy, dA_cs, prev, None, ddA, Gn, dinit)
+    params = ("C", "dy", "dA_cs", "prev", "dfinal", "ddA", "Gn", "dinit")
+    fn = make_entry("state_passing_bwd", params, [n for n in params if n != "dfinal" or has_dfinal], body)
 
     return kernel(
         in_specs=tuple(in_specs),
@@ -237,4 +244,4 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
         smem=SMEM,
         extern_smem=True,
         raw_directives=[("maxntid", (THREADS, 1, 1)), ("minnctapersm", (min_ctas,))] if min_ctas else None,
-    )(state_passing_bwd)
+    )(fn)

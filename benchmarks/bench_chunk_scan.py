@@ -52,7 +52,7 @@ def main():
         print(f"{name:12s} {bench(lambda: k(first, x, *args)):8.1f} us   rel-diff vs base {err:.1e}")
     m = triton_ref.load()
     if m is not None:
-        import mamba_ssm.ops.triton.ssd_chunk_scan as cs
+        import mamba_ssm.ops.triton.ssd_chunk_scan as cs  # pyright: ignore[reportMissingImports]
         t = bench(lambda: cs._chunk_scan_fwd(im["CB"], x, im["dt"], im["dA_cumsum"], C, im["states"], D=D, z=z))
         print(f"{'triton':12s} {t:8.1f} us")
 

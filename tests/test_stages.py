@@ -1,12 +1,17 @@
 """Each pyptx kernel against its PyTorch stage reference, in isolation."""
 import pytest
 import torch
-
-from mamba_ssd_pyptx import (build_bmm_chunk, build_chunk_cumsum, build_chunk_scan,
-                             build_chunk_state, build_chunk_state_passing, build_state_passing)
-from mamba_ssd_pyptx import reference as R
-
 from conftest import make_inputs, rel_err
+
+from mamba_ssd_pyptx import (
+    build_bmm_chunk,
+    build_chunk_cumsum,
+    build_chunk_scan,
+    build_chunk_state,
+    build_chunk_state_passing,
+    build_state_passing,
+)
+from mamba_ssd_pyptx import reference as R
 
 SHAPES = [  # (Bz, L, H, P, G, N, Q)
     (2, 256, 4, 64, 1, 64, 64),
@@ -72,7 +77,7 @@ def test_state_passing(NC, init):
     dA = -torch.rand(Bz, H, NC, Q, device="cuda", generator=g).cumsum(-1) * 0.05
     init_t = torch.randn(Bz, H, P, N, device="cuda", generator=g) if init else None
     k = build_state_passing(Bz, NC, H, P * N, Q, has_init=init)
-    args = (states.view(Bz, NC, H, P * N), dA) + ((init_t.view(Bz, H, P * N),) if init else ())
+    args = (states.view(Bz, NC, H, P * N), dA) + ((init_t.view(Bz, H, P * N),) if init_t is not None else ())
     prev, final = k(*args)
     prev_ref, final_ref = R.state_passing_stage_ref(states, dA, init_t)
     assert prev.dtype == torch.bfloat16
@@ -107,12 +112,11 @@ def test_chunk_scan(shape, D, z):
 
 
 @pytest.mark.parametrize("init", [False, True])
-@pytest.mark.parametrize("shape", SHAPES + [(1, 64 * 7, 2, 64, 1, 64, 64)],   # odd chunk count
+@pytest.mark.parametrize("shape", [*SHAPES, (1, 64 * 7, 2, 64, 1, 64, 64)],   # odd chunk count
                          ids=lambda s: "x".join(map(str, s)))
 def test_chunk_state_passing_fused(shape, init):
     """Fused stages 3+4 == chunk_state followed by state_passing."""
     Bz, L, H, P, G, N, Q = shape
-    NC = L // Q
     t, kw = make_inputs(Bz, L, H, P, G, N, init=init)
     dt_out, dA = _dt_dA(t, Q, H)
     dt_out, dA = dt_out.contiguous(), dA.contiguous()

@@ -23,13 +23,25 @@ import functools
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred, u32
 
-from ._lib import (LOG2E, WarpMma, bf16x2_to_f32, cp_async_tile, fimm, gaddr, ldsm_lane_offset,
-                   smem_stride, sreg, udiv, xor_sum, zero_fill)
+from ._lib import (
+    LOG2E,
+    WarpMma,
+    bf16x2_to_f32,
+    cp_async_tile,
+    fimm,
+    gaddr,
+    ldsm_lane_offset,
+    smem_stride,
+    sreg,
+    udiv,
+    xor_sum,
+    zero_fill,
+)
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_dbc_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, mode: str,
                   min_ctas: int = 0):
     assert mode in ("B", "C")

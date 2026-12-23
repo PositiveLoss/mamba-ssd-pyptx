@@ -1,4 +1,6 @@
 """Per-kernel GPU time of the full forward pass: pyptx (unfused, fused) vs Triton."""
+from typing import Any
+
 import torch
 from torch.profiler import ProfilerActivity, profile
 
@@ -14,7 +16,7 @@ def main():
     A = -torch.rand(H, device="cuda") - 0.5
     B = torch.randn(Bz, L, G, N, device="cuda").bfloat16()
     C = torch.randn_like(B)
-    kw = dict(D=torch.randn(H, device="cuda"), z=torch.randn_like(x), dt_softplus=True)
+    kw: dict[str, Any] = dict(D=torch.randn(H, device="cuda"), z=torch.randn_like(x), dt_softplus=True)
     fns = {"pyptx": lambda: ssd_forward(x, dt, A, B, C, Q, **kw),
            "pyptx fused": lambda: ssd_forward(x, dt, A, B, C, Q, fuse_cb=True, **kw)}
     if m is not None:

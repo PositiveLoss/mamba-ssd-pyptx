@@ -3,8 +3,8 @@
     python benchmarks/bench_state_passing.py
 """
 import torch
-
 from bench_chunk_scan import bench
+
 from mamba_ssd_pyptx import build_chunk_state, build_state_passing, ssd_forward, triton_ref
 from mamba_ssd_pyptx.chunk_state_passing import build_chunk_state_passing
 
@@ -16,8 +16,8 @@ CONFIGS = [(4, 2048, 32, 64, 1, 128, 128), (4, 2048, 32, 64, 1, 128, 64),
 def main():
     m = triton_ref.load()
     if m is not None:
-        import mamba_ssm.ops.triton.ssd_chunk_state as cst
-        import mamba_ssm.ops.triton.ssd_state_passing as stp
+        import mamba_ssm.ops.triton.ssd_chunk_state as cst  # pyright: ignore[reportMissingImports]
+        import mamba_ssm.ops.triton.ssd_state_passing as stp  # pyright: ignore[reportMissingImports]
     print(f"{'config':34s} {'CTAs':>5s} {'3+4':>8s} {'fused':>8s} {'triton':>8s}  (us)   err")
     for Bz, L, H, P, G, N, Q in CONFIGS:
         NC = L // Q
@@ -31,7 +31,10 @@ def main():
         k3 = build_chunk_state(Bz, L, H, P, G, N, Q)
         k4 = build_state_passing(Bz, NC, H, P * N, Q, has_init=False)
         kf = build_chunk_state_passing(Bz, L, H, P, G, N, Q, has_init=False)
-        sep = lambda: k4(k3(B, x, d, cs).view(Bz, NC, H, P * N), cs)
+
+        def sep(k3=k3, k4=k4, B=B, x=x, d=d, cs=cs, NC=NC):
+            return k4(k3(B, x, d, cs).view(Bz, NC, H, P * N), cs)
+
         prev_ref, fin_ref = sep()
         prev, fin = kf(B, x, d, cs)
         err = max(((prev.float().view(-1) - prev_ref.float().view(-1)).norm() / prev_ref.float().norm()).item(),

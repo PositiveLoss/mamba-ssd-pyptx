@@ -1,12 +1,22 @@
 """Backward kernels: each stage vs reference_bwd, and the assembled gradients vs autograd."""
+from typing import Any
+
 import pytest
 import torch
+from conftest import make_inputs, rel_err
 from einops import rearrange
 
 import mamba_ssd_pyptx.reference_bwd as RB
-from conftest import make_inputs, rel_err
-from mamba_ssd_pyptx import (build_dbc_bwd, build_dcb_bwd, build_dt_bwd, build_dx_bwd, build_dy_bwd,
-                             build_state_passing_bwd, mamba_chunk_scan_combined, ssd_forward)
+from mamba_ssd_pyptx import (
+    build_dbc_bwd,
+    build_dcb_bwd,
+    build_dt_bwd,
+    build_dx_bwd,
+    build_dy_bwd,
+    build_state_passing_bwd,
+    mamba_chunk_scan_combined,
+    ssd_forward,
+)
 from mamba_ssd_pyptx.reference import process_dt, ssd_ref
 
 SHAPES = [  # Bz, L, H, P, G, N, Q
@@ -16,7 +26,8 @@ SHAPES = [  # Bz, L, H, P, G, N, Q
     (1, 256, 3, 192, 1, 64, 128),
     (1, 64 * 5, 2, 64, 1, 64, 64),          # odd chunk count
 ]
-ids = lambda s: "x".join(map(str, s))
+def ids(shape):
+    return "x".join(map(str, shape))
 
 
 def _setup(shape, seed=0, **opts):
@@ -144,7 +155,7 @@ def test_stage_reference_matches_autograd():
     grads = torch.autograd.grad([out, fin], list(leaves.values()), [dout, dfin])
     mine = RB.ssd_bwd_ref(dout, dfin, **{k: v.detach() for k, v in leaves.items()}, chunk_size=Q,
                           dt_softplus=True)
-    for k, gr in zip(leaves, grads):
+    for k, gr in zip(leaves, grads, strict=True):
         assert rel_err(mine[k], gr) < 1e-5, k
 
 
@@ -161,7 +172,7 @@ E2E = [  # Bz, L, H, P, G, N, Q, opts
 def test_gradients_vs_autograd(case):
     Bz, L, H, P, G, N, Q, opts = case
     t, kw = make_inputs(Bz, L, H, P, G, N, **opts)
-    sp = dict(dt_softplus=True, dt_limit=(0.0, 0.8) if "dt_scale" in opts else (0.0, float("inf")))
+    sp: dict[str, Any] = dict(dt_softplus=True, dt_limit=(0.0, 0.8) if "dt_scale" in opts else (0.0, float("inf")))
     allin = {**t, **kw}
     leaves = {k: v.detach().clone().requires_grad_() for k, v in allin.items()}
     out, fin = mamba_chunk_scan_combined(**leaves, chunk_size=Q, return_final_states=True, **sp)
@@ -172,7 +183,7 @@ def test_gradients_vs_autograd(case):
     rl = {k: v.detach().float().requires_grad_() for k, v in allin.items()}
     ro, rf = ssd_ref(**rl, chunk_size=Q, **sp)
     rg = torch.autograd.grad([ro, rf], list(rl.values()), [dout.float(), dfin])
-    for k, a, b in zip(leaves, grads, rg):
+    for k, a, b in zip(leaves, grads, rg, strict=True):
         assert a.dtype == allin[k].dtype and a.shape == allin[k].shape, k
         assert rel_err(a, b) < 1e-2, (k, rel_err(a, b))
 

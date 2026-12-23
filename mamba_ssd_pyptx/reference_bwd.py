@@ -32,7 +32,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange, repeat
 
-from .reference import _expand_groups, process_dt
+from .reference import _expand_groups
 
 
 def silu_bwd_parts(z):
@@ -164,13 +164,21 @@ def dt_bwd_ref(ddA, ddt, dt, A, dt_out, Q, dt_bias=None, dt_softplus=False,
 def ssd_bwd_ref(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None,
                 initial_states=None, dt_softplus=False, dt_limit=(0.0, float("inf"))):
     """Full backward assembled from the stage references (fp32, no rounding)."""
-    from .reference import (bmm_chunk_stage_ref, chunk_cumsum_stage_ref, chunk_state_stage_ref,
-                            chunk_scan_stage_ref, state_passing_stage_ref)
+    from .reference import (
+        bmm_chunk_stage_ref,
+        chunk_cumsum_stage_ref,
+        chunk_scan_stage_ref,
+        chunk_state_stage_ref,
+        state_passing_stage_ref,
+    )
     Bz, L, H, P = x.shape
     Q = chunk_size
     Lp = -(-L // Q) * Q
     pad = Lp - L
-    padL = (lambda t: F.pad(t, (0, 0) * (t.dim() - 2) + (0, pad)) if pad else t)
+
+    def padL(t):
+        return F.pad(t, (0, 0) * (t.dim() - 2) + (0, pad)) if pad else t
+
     xp, Bp, Cp = padL(x.float()), padL(B.float()), padL(C.float())
     dtr = padL(dt.float())
     d, a = chunk_cumsum_stage_ref(dtr, A, Q, dt_bias, dt_softplus, dt_limit)

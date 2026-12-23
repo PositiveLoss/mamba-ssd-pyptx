@@ -7,8 +7,8 @@ epilogue variants: D and/or z on or off. Outputs of ablated runs are wrong
 on purpose; only the timings matter.
 """
 import torch
-
 from bench_chunk_scan import Bz, G, H, L, N, P, Q, bench
+
 from mamba_ssd_pyptx import build_chunk_scan, ssd_forward
 
 

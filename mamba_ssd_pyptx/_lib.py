@@ -38,7 +38,7 @@ def fimm(x: float) -> str:
     return "0f" + struct.pack(">f", float(x)).hex().upper()
 
 
-def sreg(special) -> "reg.Reg":
+def sreg(special) -> reg.Reg:
     """Copy a special register (``%tid.x``, ``%ctaid.y``...) into a u32 reg."""
     return reg.from_(special, u32)
 
@@ -225,15 +225,35 @@ class WarpMma:
                 )
 
 
-def cp_async_tile(g_ptr, s_addr, *, rows: int, row_bytes: int, g_row_bytes: int,
-                  s_stride: int, tid, nthreads: int):
-    """Issue ``cp.async.cg`` 16-byte copies for a rows x row_bytes tile.
+class CpAsyncTile:
+    """Emitter of ``cp.async.cg`` 16-byte copies for one rows x row_bytes tile.
 
-    Returns a callable ``issue(g_extra_bytes, s_extra_bytes)`` that emits
-    the copies; the per-thread addresses are computed once, here, and the
-    two extra offsets (e.g. a K-block or a pipeline stage) become
-    address immediates.
+    The per-thread addresses are computed once (in :func:`cp_async_tile`);
+    calling the object emits the copies, with two extra offsets (e.g. a
+    K-block or a pipeline stage) folded into address immediates. ``gptr`` is
+    the per-thread 64-bit source pointer; kernels may advance it in place.
     """
+
+    def __init__(self, g_thr, s_thr, passes: int, rows_per_pass: int, g_row_bytes: int, s_stride: int):
+        self.gptr = g_thr
+        self.sptr = s_thr
+        self.passes = passes
+        self.rows_per_pass = rows_per_pass
+        self.g_row_bytes = g_row_bytes
+        self.s_stride = s_stride
+
+    def __call__(self, g_extra: int = 0, s_extra: int = 0, pred=None) -> None:
+        for p in range(self.passes):
+            go = g_extra + p * self.rows_per_pass * self.g_row_bytes
+            so = s_extra + p * self.rows_per_pass * self.s_stride
+            assert go < 2 ** 31
+            ptx.cp.async_.cg(ptx.addr(self.sptr, so) if so else ptx.addr(self.sptr),
+                             ptx.addr(self.gptr, go) if go else ptx.addr(self.gptr), 16, pred=pred)
+
+
+def cp_async_tile(g_ptr, s_addr, *, rows: int, row_bytes: int, g_row_bytes: int,
+                  s_stride: int, tid, nthreads: int) -> CpAsyncTile:
+    """Set up ``cp.async`` copies of a rows x row_bytes tile (see :class:`CpAsyncTile`)."""
     cpr = row_bytes // 16                       # 16-byte chunks per row
     assert row_bytes % 16 == 0 and nthreads % cpr == 0
     rows_per_pass = nthreads // cpr
@@ -246,17 +266,7 @@ def cp_async_tile(g_ptr, s_addr, *, rows: int, row_bytes: int, g_row_bytes: int,
     chunk = tid & (cpr - 1)
     g_thr = gaddr(g_ptr, row * (g_row_bytes // 16) + chunk, 16)
     s_thr = s_addr + (row * s_stride + chunk * 16)
-
-    def issue(g_extra: int = 0, s_extra: int = 0, pred=None) -> None:
-        for p in range(passes):
-            go = g_extra + p * rows_per_pass * g_row_bytes
-            so = s_extra + p * rows_per_pass * s_stride
-            assert go < 2 ** 31
-            ptx.cp.async_.cg(ptx.addr(s_thr, so) if so else ptx.addr(s_thr),
-                             ptx.addr(g_thr, go) if go else ptx.addr(g_thr), 16, pred=pred)
-
-    issue.gptr = g_thr          # per-thread 64-bit source pointer; may be advanced in place
-    return issue
+    return CpAsyncTile(g_thr, s_thr, passes, rows_per_pass, g_row_bytes, s_stride)
 
 
 def xor_sum(val, masks) -> None:
@@ -297,3 +307,16 @@ def ensure_cuda_context(device_index: int) -> None:
     assert _libcuda.cuDeviceGet(ctypes.byref(dev), device_index) == 0
     assert _libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
     assert _libcuda.cuCtxSetCurrent(ctx) == 0
+
+
+def make_entry(name: str, all_params: tuple, present: list, body):
+    """Build ``def name(<present params>): body(<all params, None if absent>)``.
+
+    pyptx binds tensors to the entry's positional parameters by name, so each
+    optional-input combination needs its own signature.
+    """
+    args = ", ".join(n if n in present else "None" for n in all_params)
+    src = f"def {name}({', '.join(present)}):\n    body({args})\n"
+    ns = {"body": body}
+    exec(src, ns)
+    return ns[name]

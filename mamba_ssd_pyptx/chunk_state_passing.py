@@ -29,13 +29,24 @@ import functools
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred, u32
 
-from ._lib import (LOG2E, WarpMma, bf16x2_to_f32, cp_async_tile, fimm, gaddr,
-                   ldsm_lane_offset, smem_stride, sreg, udiv, zero_fill)
+from ._lib import (
+    LOG2E,
+    WarpMma,
+    bf16x2_to_f32,
+    cp_async_tile,
+    fimm,
+    gaddr,
+    ldsm_lane_offset,
+    make_entry,
+    smem_stride,
+    sreg,
+    udiv,
+)
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_chunk_state_passing(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
                               has_init: bool):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
@@ -218,12 +229,8 @@ def build_chunk_state_passing(Bz: int, L: int, H: int, P: int, G: int, N: int, Q
                                            [mm.acc[4 * nf + 2 * half], mm.acc[4 * nf + 2 * half + 1]])
         ptx.ret()
 
-    if has_init:
-        def chunk_state_passing_fwd(B, x, dt, dA_cs, init, prev, final):
-            body(B, x, dt, dA_cs, init, prev, final)
-    else:
-        def chunk_state_passing_fwd(B, x, dt, dA_cs, prev, final):
-            body(B, x, dt, dA_cs, None, prev, final)
+    params = ("B", "x", "dt", "dA_cs", "init", "prev", "final")
+    fn = make_entry("chunk_state_passing_fwd", params, [n for n in params if n != "init" or has_init], body)
 
     return kernel(
         in_specs=tuple(in_specs),
@@ -233,4 +240,4 @@ def build_chunk_state_passing(Bz: int, L: int, H: int, P: int, G: int, N: int, Q
         arch="auto",
         smem=SMEM,
         extern_smem=True,
-    )(chunk_state_passing_fwd)
+    )(fn)

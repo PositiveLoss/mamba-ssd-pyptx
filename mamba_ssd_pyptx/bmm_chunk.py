@@ -23,7 +23,7 @@ from ._lib import WarpMma, cp_async_tile, gaddr, ldsm_lane_offset, smem_stride, 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_bmm_chunk(Bz: int, L: int, G: int, N: int, Q: int, *, causal: bool = False):
     assert Q % 64 == 0 and L % Q == 0 and N % 64 == 0
     NC = L // Q

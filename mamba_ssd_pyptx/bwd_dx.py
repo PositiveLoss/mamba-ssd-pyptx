@@ -21,13 +21,24 @@ import functools
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred
 
-from ._lib import (LOG2E, WarpMma, bf16x2_to_f32, cp_async_tile, fimm, gaddr, ldsm_lane_offset,
-                   smem_stride, sreg, udiv)
+from ._lib import (
+    LOG2E,
+    WarpMma,
+    bf16x2_to_f32,
+    cp_async_tile,
+    fimm,
+    gaddr,
+    ldsm_lane_offset,
+    make_entry,
+    smem_stride,
+    sreg,
+    udiv,
+)
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has_D: bool,
                  stages: int = 1, min_ctas: int = 4):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
@@ -224,12 +235,8 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
             ptx.inst.st.global_.v4.b32(ptx.addr(g_dx, go) if go else ptx.addr(g_dx), [pko[i] for i in range(4)])
         ptx.ret()
 
-    if has_D:
-        def dx_bwd(dy, B, Gn, CB, dt, dA_cs, D, dx):
-            body(dy, B, Gn, CB, dt, dA_cs, D, dx)
-    else:
-        def dx_bwd(dy, B, Gn, CB, dt, dA_cs, dx):
-            body(dy, B, Gn, CB, dt, dA_cs, None, dx)
+    params = ("dy", "B", "Gn", "CB", "dt", "dA_cs", "D", "dx")
+    fn = make_entry("dx_bwd", params, [n for n in params if n != "D" or has_D], body)
 
     return kernel(
         in_specs=tuple(in_specs),
@@ -240,4 +247,4 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
         smem=SMEM,
         extern_smem=True,
         raw_directives=[("maxntid", (THREADS, 1, 1)), ("minnctapersm", (min_ctas,))] if min_ctas else None,
-    )(dx_bwd)
+    )(fn)

@@ -15,14 +15,14 @@ import functools
 import math
 
 from pyptx import Tile, kernel, ptx, reg
-from pyptx.types import f32, pred, u32
+from pyptx.types import f32, pred
 
-from ._lib import LN2, LOG2E, fimm, gaddr, sreg
+from ._lib import LN2, LOG2E, fimm, gaddr, make_entry, sreg
 
 WARPS = 4
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_chunk_cumsum(Bz: int, L: int, H: int, Q: int, *, has_bias: bool,
                        softplus: bool, dt_min: float, dt_max: float,
                        L_valid: int):
@@ -126,12 +126,8 @@ def build_chunk_cumsum(Bz: int, L: int, H: int, Q: int, *, has_bias: bool,
         store(q_cs, s)
         ptx.ret()
 
-    if has_bias:
-        def chunk_cumsum_fwd(dt, A, bias, dt_out, dA_cs):
-            body(dt, A, bias, dt_out, dA_cs)
-    else:
-        def chunk_cumsum_fwd(dt, A, dt_out, dA_cs):
-            body(dt, A, None, dt_out, dA_cs)
+    params = ("dt", "A", "bias", "dt_out", "dA_cs")
+    fn = make_entry("chunk_cumsum_fwd", params, [n for n in params if n != "bias" or has_bias], body)
 
     return kernel(
         in_specs=tuple(in_specs),
@@ -139,4 +135,4 @@ def build_chunk_cumsum(Bz: int, L: int, H: int, Q: int, *, has_bias: bool,
         grid=(NC, Bz, (H + WARPS - 1) // WARPS),
         block=(32 * WARPS, 1, 1),
         arch="auto",
-    )(chunk_cumsum_fwd)
+    )(fn)

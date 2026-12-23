@@ -2,9 +2,11 @@
 
     python benchmarks/bench_bwd.py
 """
-import torch
+from typing import Any
 
+import torch
 from bench_ssd import CONFIGS, bench
+
 from mamba_ssd_pyptx import mamba_chunk_scan_combined, ssd_backward, ssd_forward, triton_ref
 
 
@@ -21,7 +23,7 @@ def main():
         z = torch.randn_like(x)
         bias = torch.randn(H, device="cuda") * 0.5
         dout = torch.randn_like(x)
-        kw = dict(D=D, z=z, dt_bias=bias, dt_softplus=True)
+        kw: dict[str, Any] = dict(D=D, z=z, dt_bias=bias, dt_softplus=True)
         _, _, im = ssd_forward(x, dt, A, B, C, Q, return_intermediates=True, **kw)
         ox = im["out_x"]
         t_b = bench(lambda: ssd_backward(dout, None, x, dt, A, B, C, Q, out_x=ox, **kw))

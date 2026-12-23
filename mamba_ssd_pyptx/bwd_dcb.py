@@ -20,15 +20,27 @@ from __future__ import annotations
 import functools
 
 from pyptx import Tile, kernel, ptx, reg, smem
-from pyptx.types import b16, b32, bf16, f32, pred, u32
+from pyptx.types import b16, bf16, f32, pred, u32
 
-from ._lib import (LOG2E, WarpMma, cp_async_tile, fimm, gaddr, ldsm_lane_offset, smem_stride,
-                   sreg, udiv, xor_sum, zero_fill)
+from ._lib import (
+    LOG2E,
+    WarpMma,
+    cp_async_tile,
+    fimm,
+    gaddr,
+    ldsm_lane_offset,
+    make_entry,
+    smem_stride,
+    sreg,
+    udiv,
+    xor_sum,
+    zero_fill,
+)
 
 THREADS = 128
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 1,
                   has_dD: bool = False, min_ctas: int = 0):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and H % G == 0
@@ -51,7 +63,7 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                 Tile(Bz, H, NC, Q, f32), Tile(Bz, NC, G, Q, Q, f32),
                 Tile(Bz, NC, G, Q, Q, f32), Tile(Bz, H, NC, Q, f32), Tile(Bz, H, NC, Q, f32))
     if has_dD:
-        in_specs = in_specs + (Tile(H, P, f32),)          # dD accumulator: sum over rows of dy * x
+        in_specs = (*in_specs, Tile(H, P, f32))          # dD accumulator: sum over rows of dy * x
 
     def body(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD):
         ptrs = ptx.global_ptrs(*[t for t in (dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD) if t is not None])
@@ -166,8 +178,10 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
             for r in range(2):
                 ptx.inst.ld.global_.f32(ai[r], ptx.addr(g_ai, o + r * 32))
             for nf in range(8):
-                ptx.inst.ld.global_.v2.f32([aj[2 * nf], aj[2 * nf + 1]], ptx.addr(g_aj, o + nf * 32) if o + nf * 32 else ptx.addr(g_aj))
-                ptx.inst.ld.global_.v2.f32([dtj[2 * nf], dtj[2 * nf + 1]], ptx.addr(g_dtj, o + nf * 32) if o + nf * 32 else ptx.addr(g_dtj))
+                so = o + nf * 32
+                ptx.inst.ld.global_.v2.f32([aj[2 * nf], aj[2 * nf + 1]], ptx.addr(g_aj, so) if so else ptx.addr(g_aj))
+                ptx.inst.ld.global_.v2.f32([dtj[2 * nf], dtj[2 * nf + 1]],
+                                           ptx.addr(g_dtj, so) if so else ptx.addr(g_dtj))
 
         def head_epilogue(u_h: int):
             zero_fill(rowR)
@@ -283,12 +297,8 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                     ptx.inst.red.global_.add.f32(ptx.addr(g_out, off + 4), dcb[k + 1])
         ptx.ret()
 
-    if has_dD:
-        def dcb_bwd(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD):
-            body(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD)
-    else:
-        def dcb_bwd(dy, x, dt, dA_cs, CB, dCB, ddA, ddt):
-            body(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, None)
+    params = ("dy", "x", "dt", "dA_cs", "CB", "dCB", "ddA", "ddt", "dD")
+    fn = make_entry("dcb_bwd", params, [n for n in params if n != "dD" or has_dD], body)
 
     return kernel(
         in_specs=in_specs,
@@ -299,4 +309,4 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
         smem=SMEM,
         extern_smem=True,
         raw_directives=[("maxntid", (THREADS, 1, 1)), ("minnctapersm", (min_ctas,))] if min_ctas else None,
-    )(dcb_bwd)
+    )(fn)

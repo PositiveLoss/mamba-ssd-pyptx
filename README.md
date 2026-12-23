@@ -106,3 +106,15 @@ pytest -q                         # stages vs references, end-to-end vs sequenti
 python benchmarks/bench_ssd.py    # forward
 python benchmarks/bench_bwd.py    # backward
 ```
+
+Lint and type-check (config in `pyproject.toml`; both run clean):
+
+```bash
+ruff check .        # pycodestyle, pyflakes, isort, bugbear, pyupgrade, simplify, ...
+pyright             # standard mode over mamba_ssd_pyptx/, tests/, benchmarks/
+```
+
+## License
+
+MIT © 2026 Yehor Smoliakov, see [LICENSE](LICENSE). `third_party/mamba` is a vendored copy of
+[state-spaces/mamba](https://github.com/state-spaces/mamba) under its own Apache-2.0 license.

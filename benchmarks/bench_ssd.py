@@ -2,6 +2,8 @@
 
     python benchmarks/bench_ssd.py
 """
+from typing import Any
+
 import torch
 
 from mamba_ssd_pyptx import ssd_forward, triton_ref
@@ -38,7 +40,7 @@ def main():
         C = torch.randn_like(B)
         D = torch.randn(H, device="cuda")
         z = torch.randn_like(x)
-        kw = dict(D=D, z=z, dt_softplus=True)
+        kw: dict[str, Any] = dict(D=D, z=z, dt_softplus=True)
         t_u = bench(lambda: ssd_forward(x, dt, A, B, C, Q, **kw))
         t_f = bench(lambda: ssd_forward(x, dt, A, B, C, Q, fuse_cb=True, **kw))
         t_t = bench(lambda: m._mamba_chunk_scan_combined_fwd(x, dt, A, B, C, Q, **kw)) if m else float("nan")
