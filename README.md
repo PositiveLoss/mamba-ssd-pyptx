@@ -43,9 +43,9 @@ Per head, with $`x_t \in \mathbb{R}^{P}`$, $`B_t, C_t \in \mathbb{R}^{N}`$ and a
 the Mamba-2 SSD is the linear recurrence
 
 ```math
-\Delta_t = \operatorname{softplus}(dt_t + b), \qquad
+\Delta_t = \mathrm{softplus}(dt_t + b), \qquad
 h_t = e^{\Delta_t A}\, h_{t-1} + \Delta_t\, x_t B_t^{\top} \in \mathbb{R}^{P \times N}, \qquad
-y_t = \bigl(h_t C_t + D\, x_t\bigr) \odot \operatorname{silu}(z_t).
+y_t = \bigl(h_t C_t + D\, x_t\bigr) \odot \mathrm{silu}(z_t).
 ```
 
 Unrolled, it is one matrix product $`y = M x`$ with a lower-triangular (semiseparable) $`M`$:
@@ -75,11 +75,11 @@ in sequence length and almost all of it runs as `mma.sync` GEMMs.
 
 | stage | file | computes |
 | :---: | --- | --- |
-| 1 | `chunk_cumsum.py` | $`\Delta = \operatorname{softplus}(dt + b)`$ (clamped), $`a = \operatorname{cumsum}(\Delta A)`$ by warp-shuffle scan |
+| 1 | `chunk_cumsum.py` | $`\Delta = \mathrm{softplus}(dt + b)`$ (clamped), $`a = \mathrm{cumsum}(\Delta A)`$ by warp-shuffle scan |
 | 2 | `bmm_chunk.py` | $`CB = C B^{\top}`$ per chunk |
 | 3 | `chunk_state.py` | chunk states $`s_c`$; the weight $`e^{a_Q - a_t}\Delta_t`$ is fused into the B tile in registers |
 | 4 | `state_passing.py` | $`h_c = e^{a_Q} h_{c-1} + s_c`$, sequential over chunks |
-| 5 | `chunk_scan.py` | $`e^{a_t} h_{c-1} C_t + (L \circ CB)(\Delta x)`$ in one accumulator, $`+\,D x`$, $`\odot\,\operatorname{silu}(z)`$ |
+| 5 | `chunk_scan.py` | $`e^{a_t} h_{c-1} C_t + (L \circ CB)(\Delta x)`$ in one accumulator, $`+\,D x`$, $`\odot\,\mathrm{silu}(z)`$ |
 
 > [!TIP]
 > Stages 3 and 4 run as one kernel by default (`chunk_state_passing.py`; `fuse_state=False` splits them).
@@ -95,7 +95,7 @@ buffers (`red.global.add`) and resolved at the end.
 
 | file | computes |
 | --- | --- |
-| `bwd_elementwise.py` · dy | $`dy = d\text{out} \odot \operatorname{silu}(z)`$ and $`dz`$ (only with `z`) |
+| `bwd_elementwise.py` · dy | $`dy = d\text{out} \odot \mathrm{silu}(z)`$ and $`dz`$ (only with `z`) |
 | `bwd_state_passing.py` | reverse recurrence $`G_c = e^{a_Q} G_{c+1} + dy^{\top}(e^{a} \odot C)`$ → per-chunk state gradients, $`d\,h_0`$, $`\partial a_Q`$ (mirror of the fused forward kernel) |
 | `bwd_dcb.py` | diagonal blocks: $`dM = dy\, x^{\top}`$ per head → $`dCB`$ (summed over the group's heads), intra-chunk $`\partial a`$ / $`\partial \Delta`$, $`dD`$ |
 | `bwd_dx.py` | $`dx = w \odot (B G^{\top}) + M^{\top} dy + D\, dy`$ (transpose of `chunk_scan`; $`M`$ built in SMEM, read with `ldmatrix.trans`) |
