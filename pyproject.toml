@@ -1,0 +1,20 @@
+[project]
+name = "mamba-ssd-pyptx"
+version = "0.1.0"
+description = "Mamba-2 SSD forward pass (mamba_chunk_scan_combined) as handwritten pyptx kernels"
+requires-python = ">=3.10"
+dependencies = ["pyptx[torch]==0.1.1", "torch>=2.4", "einops"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ninja", "triton", "packaging"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["mamba_ssd_pyptx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore:No spec registered for 'mma.sync"]

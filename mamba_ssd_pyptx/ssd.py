@@ -1,0 +1,185 @@
+"""``mamba_chunk_scan_combined`` built from the five pyptx kernels.
+
+Forward:  chunk_cumsum -> chunk_state -> state_passing -> bmm_chunk -> chunk_scan
+By default stages 3 and 4 run as one kernel (``chunk_state_passing``;
+``fuse_state=False`` runs them separately and also returns the per-chunk
+states as an intermediate). With ``fuse_cb=True``, chunk_scan recomputes C @ B^T itself and
+bmm_chunk is skipped.
+
+Backward: there are no pyptx backward kernels yet. The autograd function
+saves the inputs and, in backward, re-runs the fp32 PyTorch reference
+(:func:`mamba_ssd_pyptx.reference.ssd_ref`) under autograd. Gradients are
+therefore exact (up to fp32) but the backward pass runs at PyTorch speed.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+
+from .bmm_chunk import build_bmm_chunk
+from .chunk_cumsum import build_chunk_cumsum
+from .chunk_scan import build_chunk_scan
+from .chunk_state import build_chunk_state
+from .chunk_state_passing import build_chunk_state_passing
+from .state_passing import build_state_passing
+
+SUPPORTED_CHUNK = (64, 128, 256)
+
+
+def _check(cond, msg):
+    if not cond:
+        raise ValueError(msg)
+
+
+def ssd_forward(x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None, initial_states=None,
+                dt_softplus=False, dt_limit=(0.0, float("inf")), fuse_cb=False, fuse_state=True,
+                return_intermediates=False):
+    """Run the five-stage SSD forward pass with the pyptx kernels.
+
+    Shapes follow ``mamba_ssm.ops.triton.ssd_combined.mamba_chunk_scan_combined``:
+
+    x, z: (batch, seqlen, nheads, headdim) bf16 · dt: (batch, seqlen, nheads)
+    A, dt_bias: (nheads,) · B, C: (batch, seqlen, ngroups, dstate) bf16
+    D: (nheads,) or (nheads, headdim) · initial_states: (batch, nheads, headdim, dstate)
+
+    Returns ``(out, final_states)``, plus a dict of every intermediate when
+    ``return_intermediates`` is set. ``out`` is bf16, ``final_states`` fp32.
+    """
+    Bz, L, H, P = x.shape
+    G, N = B.shape[2], B.shape[3]
+    Q = int(chunk_size)
+    _check(x.is_cuda, "inputs must be CUDA tensors")
+    _check(Q in SUPPORTED_CHUNK, f"chunk_size must be one of {SUPPORTED_CHUNK}")
+    _check(P % 64 == 0, f"headdim must be a multiple of 64 (got {P})")
+    _check(N in (64, 128, 256), f"dstate must be 64, 128 or 256 (got {N})")
+    _check(H % G == 0, "nheads must be a multiple of ngroups")
+    _check(x.dtype == torch.bfloat16 and B.dtype == torch.bfloat16 and C.dtype == torch.bfloat16,
+           "x, B and C must be bfloat16")
+    _check(B.shape == C.shape == (Bz, L, G, N), "B and C must be (batch, seqlen, ngroups, dstate)")
+    _check(dt.shape == (Bz, L, H) and A.shape == (H,), "bad dt / A shape")
+    if z is not None:
+        _check(z.shape == x.shape and z.dtype == torch.bfloat16, "z must match x (bf16)")
+
+    NC = math.ceil(L / Q)
+    Lp = NC * Q
+    pad = Lp - L
+    for t in (x, B, C, z):
+        if t is not None:
+            _check(t.numel() * Lp // L < 2 ** 32, "tensors must have < 2**32 elements")
+    _check(Bz * NC * H * P * N < 2 ** 32, "states tensor must have < 2**32 elements")
+
+    def prep(t, dtype):
+        t = t.to(dtype)
+        if pad:
+            t = F.pad(t, (0, 0) * (t.dim() - 2) + (0, pad))
+        return t.contiguous()
+
+    xp = prep(x, torch.bfloat16)
+    Bp = prep(B, torch.bfloat16)
+    Cp = prep(C, torch.bfloat16)
+    zp = prep(z, torch.bfloat16) if z is not None else None
+    dtp = prep(dt, torch.float32)
+    A32 = A.float().contiguous()
+
+    # 1. dt preprocessing + intra-chunk cumulative decay
+    k1 = build_chunk_cumsum(Bz, Lp, H, Q, has_bias=dt_bias is not None, softplus=bool(dt_softplus),
+                            dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L)
+    if dt_bias is not None:
+        dt_out, dA_cs = k1(dtp, A32, dt_bias.float().contiguous())
+    else:
+        dt_out, dA_cs = k1(dtp, A32)
+
+    init = None
+    if initial_states is not None:
+        _check(initial_states.shape == (Bz, H, P, N), "initial_states must be (b, h, p, n)")
+        init = initial_states.float().contiguous()
+    if fuse_state:
+        # 3.+4. chunk states and their propagation in one pass; per-chunk f32
+        # states never reach HBM
+        states = None
+        k34 = build_chunk_state_passing(Bz, Lp, H, P, G, N, Q, has_init=init is not None)
+        prev, final = k34(Bp, xp, dt_out, dA_cs, *([init] if init is not None else []))
+    else:
+        # 3. chunk end states
+        states = build_chunk_state(Bz, Lp, H, P, G, N, Q)(Bp, xp, dt_out, dA_cs)
+        # 4. propagate across chunks
+        k4 = build_state_passing(Bz, NC, H, P * N, Q, has_init=init is not None)
+        flat = states.view(Bz, NC, H, P * N)
+        if init is not None:
+            prev, final = k4(flat, dA_cs, init.view(Bz, H, P * N))
+        else:
+            prev, final = k4(flat, dA_cs)
+    prev = prev.view(Bz, NC, H, P, N)
+
+    # 5. outputs
+    extra = []
+    if D is not None:
+        Dm = D.float() if D.dim() == 2 else D.float()[:, None].expand(H, P)
+        extra.append(Dm.contiguous())
+    if zp is not None:
+        extra.append(zp)
+    # out_x (the pre-gate output) is only materialized when asked for: the
+    # backward pass here recomputes instead of reading it.
+    k5 = build_chunk_scan(Bz, Lp, H, P, G, N, Q, has_D=D is not None, has_z=z is not None,
+                          fuse_cb=fuse_cb, store_out_x=return_intermediates)
+    if fuse_cb:
+        CB = None
+        res = k5(Bp, xp, dt_out, dA_cs, Cp, prev, *extra)
+    else:
+        CB = build_bmm_chunk(Bz, Lp, G, N, Q)(Cp, Bp)
+        res = k5(CB, xp, dt_out, dA_cs, Cp, prev, *extra)
+    out, out_x = (res if (z is not None and return_intermediates) else (res, None))
+    if pad:
+        out = out[:, :L]
+        out_x = out_x[:, :L] if out_x is not None else None
+    final = final.view(Bz, H, P, N)
+    if not return_intermediates:
+        return out, final
+    return out, final, dict(dt=dt_out, dA_cumsum=dA_cs, CB=CB, chunk_states=states,
+                            states=prev, out_x=out_x)
+
+
+class _SSDFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, dt, A, B, C, D, z, dt_bias, initial_states, chunk_size, dt_softplus,
+                dt_limit, fuse_cb):
+        out, final = ssd_forward(x, dt, A, B, C, chunk_size, D=D, z=z, dt_bias=dt_bias,
+                                 initial_states=initial_states, dt_softplus=dt_softplus,
+                                 dt_limit=dt_limit, fuse_cb=fuse_cb)
+        ctx.save_for_backward(x, dt, A, B, C, D, z, dt_bias, initial_states)
+        ctx.cfg = (chunk_size, dt_softplus, dt_limit)
+        return out, final
+
+    @staticmethod
+    def backward(ctx, dout, dfinal):
+        from .reference import ssd_ref
+        saved = ctx.saved_tensors
+        chunk_size, dt_softplus, dt_limit = ctx.cfg
+        with torch.enable_grad():
+            leaves = [t.detach().requires_grad_(t.requires_grad) if t is not None else None
+                      for t in saved]
+            x, dt, A, B, C, D, z, dt_bias, init = leaves
+            out, final = ssd_ref(x, dt, A, B, C, chunk_size, D=D, z=z, dt_bias=dt_bias,
+                                 initial_states=init, dt_softplus=dt_softplus, dt_limit=dt_limit)
+            pairs = [(out, dout)]
+            if dfinal is not None:
+                pairs.append((final, dfinal))
+            want = [t for t in leaves if t is not None and t.requires_grad]
+            grads = torch.autograd.grad([o for o, _ in pairs], want,
+                                        [g.to(o.dtype) for o, g in pairs], allow_unused=True)
+        it = iter(grads)
+        res = [next(it) if (t is not None and t.requires_grad) else None for t in leaves]
+        res = [g.to(t.dtype) if g is not None else None for g, t in zip(res, saved)]
+        return (*res, None, None, None, None)
+
+
+def mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None,
+                              initial_states=None, dt_softplus=False,
+                              dt_limit=(0.0, float("inf")), return_final_states=False,
+                              fuse_cb=False):
+    """Drop-in for ``mamba_ssm``'s function of the same name (no seq_idx / cu_seqlens)."""
+    out, final = _SSDFunction.apply(x, dt, A, B, C, D, z, dt_bias, initial_states, chunk_size,
+                                    dt_softplus, tuple(dt_limit), fuse_cb)
+    return (out, final) if return_final_states else out

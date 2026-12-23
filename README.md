@@ -1,0 +1,73 @@
+# mamba-ssd-pyptx
+
+Mamba-2 SSD forward pass (`mamba_chunk_scan_combined`) written as five handwritten
+[pyptx](https://pyptx.dev) kernels for Ampere-class GPUs (`cp.async` + `ldmatrix` + `mma.sync`,
+`arch="auto"`; developed on an RTX 3090 / sm_86).
+
+| stage | file | what |
+| --- | --- | --- |
+| 1 | `chunk_cumsum.py` | dt + bias → softplus → clamp, warp-shuffle scan → `dA_cumsum` |
+| 2 | `bmm_chunk.py` | `CB = C Bᵀ` per chunk (mma.sync) |
+| 3 | `chunk_state.py` | chunk end states; `exp(dA_last − dA_t)·dt_t` fused into the B tile in registers |
+| 4 | `state_passing.py` | sequential recurrence over chunks (v4 loads, unrolled ×4) |
+| 5 | `chunk_scan.py` | `exp(dA)·C sᵀ` + `(L∘CB) x` into one accumulator, `+ D·x`, `· silu(z)` |
+
+`fuse_cb=True` skips stage 2: `chunk_scan` recomputes `C Bᵀ` per warp and turns the f32
+accumulator straight into the bf16 A fragment of the second GEMM, so CB never reaches HBM.
+
+```python
+from mamba_ssd_pyptx import mamba_chunk_scan_combined
+y = mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size=128, D=D, z=z, dt_bias=dt_bias,
+                              dt_softplus=True)                # same signature as mamba_ssm
+```
+
+Constraints: bf16 `x/B/C/z`; `chunk_size ∈ {64,128,256}`; `headdim % 64 == 0`;
+`dstate ∈ {64,128,256}`; any `seqlen` (padded internally); no `seq_idx`/`cu_seqlens`.
+Backward re-runs the fp32 PyTorch reference under autograd: the gradients are correct, but the backward pass is not fast yet.
+
+## Performance (RTX 3090, forward with D and z, ms)
+
+| config | pyptx | pyptx + fuse_cb | Triton (mamba_ssm) |
+| --- | --- | --- | --- |
+| B4 L2048 H32 P64 N128 Q64 | **0.390** | 0.413 | 0.939 |
+| B4 L2048 H32 P64 N128 Q128 | **0.347** | 0.451 | 0.718 |
+| B2 L4096 H32 P64 N128 Q256 | **0.426** | 0.564 | 0.664 |
+| B8 L1024 H24 P64 N64 Q64 | 0.232 | **0.219** | 0.469 |
+
+Stages 3 and 4 run as one kernel by default (`chunk_state_passing.py`, `fuse_state=False` to split
+them). On its own, `state_passing` was already at DRAM bandwidth (~830 GB/s, the same as
+`torch.clone`): most of its time was reading the f32 per-chunk states that `chunk_state` had just
+written. The fused kernel walks the chunks of one (batch, head, 64×64 state tile) in order and keeps
+the running state in the f32 `mma` accumulators. `x`, `B`, `dt` and `dA` for the next chunk are
+prefetched (x via double-buffered `cp.async`) while the current chunk's GEMM runs, so only the bf16
+states and the final state reach HBM. Compared with the two kernels (`benchmarks/bench_state_passing.py`)
+it is 1.5–3.2× faster; compared with Triton's chunk_state + state_passing, 1.2–3.8× faster.
+
+`chunk_scan` (B4 L2048 H32 Q128, with D and z) went 254 → 193 µs in a second pass. It is now within about 10% of the
+DRAM floor for its ~140 MB of unique traffic. The second pass made three changes:
+
+- It runs single-buffered with `.maxntid`/`.minnctapersm 5`, which brings it to 96 registers and 18 KB SMEM.
+  This kernel is bound by occupancy and memory latency, so more resident CTAs beat double-buffering.
+  (`.minnctapersm` is ignored by ptxas without `.maxntid`.)
+- `D * x` uses the x rows already staged in SMEM for the last causal block instead of re-reading x.
+- `out_x` (the pre-gate output) is only written when intermediates are requested.
+
+What mattered for `chunk_scan` (599 → 254 µs at B4 L2048 Q128; Triton 395 µs), found with
+`benchmarks/ablate_chunk_scan.py`:
+
+1. **Grid order:** heads are the fastest grid dimension, so CTAs that read the same CB block and C tile
+   run back to back and hit in L2. With heads slowest, the 6 MB L2 had evicted them before the next
+   head ran. The same change in `chunk_state` took it from 176 to 132 µs.
+2. **Epilogue loads issued first:** x/z/D are loaded at kernel start. In the epilogue they sat behind
+   `out` stores that ptxas must assume may alias them, so every load was serialized.
+3. **Coalesced epilogue:** accumulators go through an f32 SMEM tile, and each thread then handles 8
+   consecutive outputs with 16-byte loads and stores, instead of the 4-byte accesses of the fragment layout.
+
+## Tests and benchmark
+
+```bash
+uv venv && uv pip install -e '.[dev]'
+git clone --depth 1 https://github.com/state-spaces/mamba third_party/mamba   # Triton parity reference
+pytest -q                         # stages vs references, end-to-end vs sequential scan / Triton, autograd, CUDA graphs
+python benchmarks/bench_ssd.py
+```
