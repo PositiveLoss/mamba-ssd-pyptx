@@ -193,6 +193,31 @@ ruff check .        # pycodestyle, pyflakes, isort, bugbear, pyupgrade, simplify
 pyright             # standard mode over mamba_ssd/, tests/, benchmarks/
 ```
 
+## Citation
+
+If you use these kernels, please cite this repository:
+
+```bibtex
+@software{smoliakov2026mambassdpyptx,
+  author = {Smoliakov, Yehor},
+  title  = {mamba-ssd-pyptx: Mamba-2 {SSD} forward and backward as handwritten pyptx kernels},
+  year   = {2026},
+  url    = {https://github.com/PositiveLoss/mamba-ssd-pyptx},
+  note   = {Version 0.1.0}
+}
+```
+
+and the Mamba-2 paper that introduced the SSD algorithm:
+
+```bibtex
+@inproceedings{dao2024transformers,
+  author    = {Dao, Tri and Gu, Albert},
+  title     = {Transformers are {SSM}s: Generalized Models and Efficient Algorithms Through Structured State Space Duality},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+```
+
 ## License
 
 MIT © 2026 Yehor Smoliakov, see [LICENSE](LICENSE). `third_party/mamba` is a vendored copy of

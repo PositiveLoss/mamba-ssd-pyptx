@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use these kernels, please cite this repository and the Mamba-2 paper."
+title: "mamba-ssd-pyptx: Mamba-2 SSD forward and backward as handwritten pyptx kernels"
+type: software
+authors:
+  - family-names: Smoliakov
+    given-names: Yehor
+version: 0.1.0
+date-released: 2026-12-24
+license: MIT
+repository-code: "https://github.com/PositiveLoss/mamba-ssd-pyptx"
+keywords:
+  - mamba
+  - mamba2
+  - ssd
+  - state-space-model
+  - cuda
+  - ptx
+  - pyptx
+references:
+  - type: conference-paper
+    title: "Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space Duality"
+    authors:
+      - family-names: Dao
+        given-names: Tri
+      - family-names: Gu
+        given-names: Albert
+    year: 2024
+    conference:
+      name: "International Conference on Machine Learning (ICML)"
