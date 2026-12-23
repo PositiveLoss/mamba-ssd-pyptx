@@ -257,3 +257,43 @@ def cp_async_tile(g_ptr, s_addr, *, rows: int, row_bytes: int, g_row_bytes: int,
 
     issue.gptr = g_thr          # per-thread 64-bit source pointer; may be advanced in place
     return issue
+
+
+def xor_sum(val, masks) -> None:
+    """In-place f32 butterfly sum over the lanes that differ in ``masks`` bits.
+
+    ``xor_sum(v, (1, 2))`` sums the 4 lanes of an mma row group (same gid);
+    ``xor_sum(v, (4, 8, 16))`` sums the 8 lanes that share a column (same tig).
+    """
+    for m in masks:
+        src = reg.scalar(b32)
+        ptx.inst.mov.b32(src, val)
+        tmp = reg.scalar(b32)
+        ptx.inst.shfl.sync.bfly.b32(tmp, src, m, 31, -1)
+        tf = reg.scalar(f32)
+        ptx.inst.mov.b32(tf, tmp)
+        ptx.inst.add.f32(val, val, tf)
+
+
+_libcuda = None
+
+
+def ensure_cuda_context(device_index: int) -> None:
+    """Make the device's primary context current on this thread if none is.
+
+    pyptx launches through the driver API and relies on a current context;
+    autograd runs backward on its own worker thread, where (unlike torch's
+    runtime-API calls) nothing has made one current yet.
+    """
+    import ctypes
+    global _libcuda
+    if _libcuda is None:
+        _libcuda = ctypes.CDLL("libcuda.so.1")
+    cur = ctypes.c_void_p()
+    if _libcuda.cuCtxGetCurrent(ctypes.byref(cur)) == 0 and cur.value:
+        return
+    dev = ctypes.c_int()
+    ctx = ctypes.c_void_p()
+    assert _libcuda.cuDeviceGet(ctypes.byref(dev), device_index) == 0
+    assert _libcuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
+    assert _libcuda.cuCtxSetCurrent(ctx) == 0

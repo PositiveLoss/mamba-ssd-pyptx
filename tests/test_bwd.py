@@ -1,0 +1,204 @@
+"""Backward kernels: each stage vs reference_bwd, and the assembled gradients vs autograd."""
+import pytest
+import torch
+from einops import rearrange
+
+import mamba_ssd_pyptx.reference_bwd as RB
+from conftest import make_inputs, rel_err
+from mamba_ssd_pyptx import (build_dbc_bwd, build_dcb_bwd, build_dt_bwd, build_dx_bwd, build_dy_bwd,
+                             build_state_passing_bwd, mamba_chunk_scan_combined, ssd_forward)
+from mamba_ssd_pyptx.reference import process_dt, ssd_ref
+
+SHAPES = [  # Bz, L, H, P, G, N, Q
+    (2, 256, 4, 64, 1, 64, 64),
+    (1, 384, 4, 128, 2, 128, 128),
+    (1, 512, 6, 64, 2, 256, 256),
+    (1, 256, 3, 192, 1, 64, 128),
+    (1, 64 * 5, 2, 64, 1, 64, 64),          # odd chunk count
+]
+ids = lambda s: "x".join(map(str, s))
+
+
+def _setup(shape, seed=0, **opts):
+    Bz, L, H, P, G, N, Q = shape
+    t, kw = make_inputs(Bz, L, H, P, G, N, seed=seed, **opts)
+    _, _, im = ssd_forward(**t, chunk_size=Q, dt_softplus=True, return_intermediates=True, **kw)
+    g = torch.Generator(device="cuda").manual_seed(seed + 7)
+    dy = torch.randn(Bz, L, H, P, device="cuda", generator=g).bfloat16()
+    dfin = torch.randn(Bz, H, P, N, device="cuda", generator=g)
+    return t, kw, im, dy, dfin
+
+
+@pytest.mark.parametrize("dfinal", [False, True])
+@pytest.mark.parametrize("shape", SHAPES, ids=ids)
+def test_state_passing_bwd(shape, dfinal):
+    Bz, L, H, P, G, N, Q = shape
+    t, _, im, dy, dfin = _setup(shape)
+    a, prev = im["dA_cumsum"], im["states"]
+    ddA = torch.zeros_like(a)
+    Gn, dinit = build_state_passing_bwd(Bz, L, H, P, G, N, Q, has_dfinal=dfinal)(
+        t["C"], dy, a, prev, *([dfin] if dfinal else []), ddA)
+    Gr, dir_, dlr = RB.state_passing_bwd_ref(dy, t["C"], a, prev, dfin if dfinal else None)
+    assert rel_err(Gn, Gr) < 5e-3 and rel_err(dinit, dir_) < 5e-3
+    assert rel_err(ddA[..., -1], dlr) < 1e-2 and ddA[..., :-1].abs().max() == 0
+
+
+@pytest.mark.parametrize("dD", [False, True])
+@pytest.mark.parametrize("shape", SHAPES, ids=ids)
+def test_dcb_bwd(shape, dD):
+    Bz, L, H, P, G, N, Q = shape
+    t, _, im, dy, _ = _setup(shape)
+    a, d, CB = im["dA_cumsum"], im["dt"], im["CB"]
+    HPG = H // G
+    HS = 2 if HPG % 2 == 0 else 1
+    dCB, ddA, ddt = torch.zeros_like(CB), torch.zeros_like(a), torch.zeros_like(a)
+    dDt = torch.zeros(H, P, device="cuda")
+    build_dcb_bwd(Bz, L, H, P, G, Q, HS=HS, has_dD=dD)(dy, t["x"], d, a, CB, dCB, ddA, ddt,
+                                                        *([dDt] if dD else []))
+    r = RB.dcb_ref(dy, t["x"], d, a, CB)
+    assert rel_err(dCB, r[0]) < 1e-5 and rel_err(ddA, r[1]) < 1e-5 and rel_err(ddt, r[2]) < 1e-5
+    if dD:
+        assert rel_err(dDt, (dy.float() * t["x"].float()).sum((0, 1))) < 1e-5
+
+
+@pytest.mark.parametrize("D", [None, "h", "hp"])
+@pytest.mark.parametrize("shape", SHAPES, ids=ids)
+def test_dx_bwd(shape, D):
+    Bz, L, H, P, G, N, Q = shape
+    t, kw, im, dy, dfin = _setup(shape, D=D)
+    a, d, CB, prev = im["dA_cumsum"], im["dt"], im["CB"], im["states"]
+    Gn, _ = build_state_passing_bwd(Bz, L, H, P, G, N, Q, has_dfinal=True)(
+        t["C"], dy, a, prev, dfin, torch.zeros_like(a))
+    Dv = kw.get("D")
+    extra = [] if Dv is None else [(Dv.float() if Dv.dim() == 2 else Dv.float()[:, None].expand(H, P)).contiguous()]
+    dx = build_dx_bwd(Bz, L, H, P, G, N, Q, has_D=Dv is not None)(dy, t["B"], Gn, CB, d, a, *extra)
+    assert rel_err(dx, RB.dx_ref(dy, t["x"], d, a, CB, t["B"], Gn, Dv)) < 5e-3
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=ids)
+def test_dC_dB_bwd(shape):
+    Bz, L, H, P, G, N, Q = shape
+    t, _, im, dy, dfin = _setup(shape)
+    a, d, CB, prev = im["dA_cumsum"], im["dt"], im["CB"], im["states"]
+    Gn, _ = build_state_passing_bwd(Bz, L, H, P, G, N, Q, has_dfinal=True)(
+        t["C"], dy, a, prev, dfin, torch.zeros_like(a))
+    dCB = RB.dcb_ref(dy, t["x"], d, a, CB)[0].contiguous()
+    ddA = torch.zeros_like(a)
+    dC = build_dbc_bwd(Bz, L, H, P, G, N, Q, mode="C")(dy, prev, t["C"], t["B"], dCB, d, a, ddA)
+    dCr, ddAr = RB.dC_ref(dy, a, prev, t["C"], dCB, t["B"])
+    assert rel_err(dC, dCr) < 5e-3 and rel_err(ddA, ddAr) < 1e-5
+    ddA, ddt = torch.zeros_like(a), torch.zeros_like(a)
+    dB = build_dbc_bwd(Bz, L, H, P, G, N, Q, mode="B")(t["x"], Gn, t["B"], t["C"], dCB, d, a, ddA, ddt)
+    dBr, ddAr, ddtr = RB.dB_ref(t["x"], d, a, Gn, t["B"], dCB, t["C"])
+    assert rel_err(dB, dBr) < 5e-3 and rel_err(ddA, ddAr) < 1e-5 and rel_err(ddt, ddtr) < 1e-5
+
+
+@pytest.mark.parametrize("has_z,has_D", [(True, True), (True, False), (False, True)])
+def test_dy_bwd(has_z, has_D):
+    Bz, L, H, P = 2, 256, 4, 64
+    g = torch.Generator(device="cuda").manual_seed(3)
+    dout, z, ox, x = (torch.randn(Bz, L, H, P, device="cuda", generator=g).bfloat16() for _ in range(4))
+    dD = torch.zeros(H, P, device="cuda")
+    k = build_dy_bwd(Bz, L, H, P, has_z=has_z, has_D=has_D, rows_per_cta=32)
+    res = k(dout, *([z, ox] if has_z else []), *([x, dD] if has_D else []))
+    dyr, dzr = RB.dy_dz_ref(dout, ox, z if has_z else None)
+    if has_z:
+        assert rel_err(res[0], dyr) < 5e-3 and rel_err(res[1], dzr) < 5e-3
+    if has_D:
+        assert rel_err(dD, (dyr * x.float()).sum((0, 1))) < 1e-5
+
+
+@pytest.mark.parametrize("bias,softplus,lim,Lv", [
+    (True, True, (0.0, float("inf")), 256), (False, True, (0.05, 0.5), 200), (True, False, (0.0, 1.0), 256)])
+def test_dt_bwd(bias, softplus, lim, Lv):
+    Bz, L, H, Q = 2, 256, 4, 64
+    NC = L // Q
+    g = torch.Generator(device="cuda").manual_seed(4)
+    ddA = torch.randn(Bz, H, NC, Q, device="cuda", generator=g)
+    ddt = torch.randn_like(ddA)
+    raw = torch.randn(Bz, L, H, device="cuda", generator=g) * 2
+    if not softplus:
+        raw = raw.abs() * 0.4
+    A = -torch.rand(H, device="cuda", generator=g) - 0.5
+    b_ = torch.randn(H, device="cuda", generator=g) * 0.5
+    d = process_dt(raw, b_ if bias else None, softplus, lim) * (torch.arange(L, device="cuda") < Lv)[None, :, None]
+    d = rearrange(d, "b (c l) h -> b h c l", l=Q).contiguous()
+    dA, db = torch.zeros(H, device="cuda"), torch.zeros(H, device="cuda")
+    k = build_dt_bwd(Bz, L, H, Q, has_bias=bias, softplus=softplus, dt_min=lim[0], dt_max=lim[1], L_valid=Lv)
+    out = k(ddA, ddt, d, raw, A, *([b_] if bias else []), dA, *([db] if bias else []))
+    gr, dAr, dbr = RB.dt_bwd_ref(ddA, ddt, raw[:, :Lv], A, d, Q, b_ if bias else None, softplus, lim)
+    assert rel_err(out[:, :Lv], gr) < 1e-5 and rel_err(dA, dAr) < 1e-5
+    assert out[:, Lv:].abs().max().item() == 0 if Lv < L else True
+    if bias:
+        assert rel_err(db, dbr) < 1e-5
+
+
+def test_stage_reference_matches_autograd():
+    """The decomposition the kernels implement is exact (fp32 vs autograd)."""
+    Bz, L, H, P, G, N, Q = 1, 200, 4, 64, 2, 64, 64
+    t, kw = make_inputs(Bz, L, H, P, G, N, D="hp", z=True, bias=True, init=True)
+    leaves = {k: v.detach().float().requires_grad_() for k, v in {**t, **kw}.items()}
+    out, fin = ssd_ref(**leaves, chunk_size=Q, dt_softplus=True)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    dout, dfin = torch.randn(out.shape, device="cuda", generator=g), torch.randn(fin.shape, device="cuda", generator=g)
+    grads = torch.autograd.grad([out, fin], list(leaves.values()), [dout, dfin])
+    mine = RB.ssd_bwd_ref(dout, dfin, **{k: v.detach() for k, v in leaves.items()}, chunk_size=Q,
+                          dt_softplus=True)
+    for k, gr in zip(leaves, grads):
+        assert rel_err(mine[k], gr) < 1e-5, k
+
+
+E2E = [  # Bz, L, H, P, G, N, Q, opts
+    (2, 256, 4, 64, 1, 64, 64, dict(D="h", z=True, bias=True, init=True)),
+    (1, 200, 4, 64, 2, 64, 64, dict(D="hp", dt_scale=2.0)),
+    (1, 384, 8, 128, 2, 128, 128, dict(z=True, bias=True)),
+    (1, 700, 4, 64, 1, 256, 256, dict(D="h", init=True)),
+    (2, 512, 6, 192, 3, 64, 128, dict(z=True, D="h", bias=True)),
+]
+
+
+@pytest.mark.parametrize("case", E2E, ids=lambda c: "x".join(map(str, c[:7])))
+def test_gradients_vs_autograd(case):
+    Bz, L, H, P, G, N, Q, opts = case
+    t, kw = make_inputs(Bz, L, H, P, G, N, **opts)
+    sp = dict(dt_softplus=True, dt_limit=(0.0, 0.8) if "dt_scale" in opts else (0.0, float("inf")))
+    allin = {**t, **kw}
+    leaves = {k: v.detach().clone().requires_grad_() for k, v in allin.items()}
+    out, fin = mamba_chunk_scan_combined(**leaves, chunk_size=Q, return_final_states=True, **sp)
+    g = torch.Generator(device="cuda").manual_seed(1)
+    dout = torch.randn(out.shape, device="cuda", generator=g).bfloat16()
+    dfin = torch.randn(fin.shape, device="cuda", generator=g)
+    grads = torch.autograd.grad([out, fin], list(leaves.values()), [dout, dfin])
+    rl = {k: v.detach().float().requires_grad_() for k, v in allin.items()}
+    ro, rf = ssd_ref(**rl, chunk_size=Q, **sp)
+    rg = torch.autograd.grad([ro, rf], list(rl.values()), [dout.float(), dfin])
+    for k, a, b in zip(leaves, grads, rg):
+        assert a.dtype == allin[k].dtype and a.shape == allin[k].shape, k
+        assert rel_err(a, b) < 1e-2, (k, rel_err(a, b))
+
+
+def test_out_only_and_partial_grads():
+    """final_states unused (dfinal None) and only some inputs requiring grad."""
+    Bz, L, H, P, G, N, Q = 1, 256, 4, 64, 1, 64, 64
+    t, kw = make_inputs(Bz, L, H, P, G, N, D="h", z=True)
+    x = t["x"].clone().requires_grad_()
+    B = t["B"].clone().requires_grad_()
+    out = mamba_chunk_scan_combined(x, t["dt"], t["A"], B, t["C"], Q, dt_softplus=True, **kw)
+    gx, gB = torch.autograd.grad(out.float().square().sum(), [x, B])
+    xr = t["x"].float().requires_grad_()
+    Br = t["B"].float().requires_grad_()
+    outr, _ = ssd_ref(xr, t["dt"], t["A"], Br, t["C"], Q, dt_softplus=True, **kw)
+    rx, rB = torch.autograd.grad(outr.square().sum(), [xr, Br])
+    assert rel_err(gx, rx) < 1e-2 and rel_err(gB, rB) < 1e-2
+
+
+def test_reference_backward_option():
+    Bz, L, H, P, G, N, Q = 1, 128, 2, 64, 1, 64, 64
+    t, kw = make_inputs(Bz, L, H, P, G, N, D="h")
+    g = []
+    for mode in ("pyptx", "reference"):
+        x = t["x"].clone().requires_grad_()
+        out = mamba_chunk_scan_combined(x, t["dt"], t["A"], t["B"], t["C"], Q, dt_softplus=True,
+                                        backward=mode, **kw)
+        g.append(torch.autograd.grad(out.float().sum(), x)[0])
+    assert rel_err(g[0], g[1]) < 1e-2

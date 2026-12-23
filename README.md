@@ -1,6 +1,6 @@
 # mamba-ssd-pyptx
 
-Mamba-2 SSD forward pass (`mamba_chunk_scan_combined`) written as five handwritten
+Mamba-2 SSD (`mamba_chunk_scan_combined`), forward and backward, written as handwritten
 [pyptx](https://pyptx.dev) kernels for Ampere-class GPUs (`cp.async` + `ldmatrix` + `mma.sync`,
 `arch="auto"`; developed on an RTX 3090 / sm_86).
 
@@ -23,7 +23,38 @@ y = mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size=128, D=D, z=z, dt_bias=
 
 Constraints: bf16 `x/B/C/z`; `chunk_size ∈ {64,128,256}`; `headdim % 64 == 0`;
 `dstate ∈ {64,128,256}`; any `seqlen` (padded internally); no `seq_idx`/`cu_seqlens`.
-Backward re-runs the fp32 PyTorch reference under autograd: the gradients are correct, but the backward pass is not fast yet.
+
+### Backward
+
+`ssd_bwd.py` recomputes dt / `dA_cumsum`, CB and the chunk states with the forward kernels (the forward
+saves only its inputs and, with `z`, the pre-gate output), then runs six backward kernels. The scalar
+gradients (dt, A, dt_bias) are accumulated per position as d`dA_cumsum` and d`dt` in two fp32 buffers
+(`red.global.add`) and resolved at the end.
+
+| file | computes |
+| --- | --- |
+| `bwd_elementwise.py` · dy | `dy = dout·silu(z)`, `dz` (only with z) |
+| `bwd_state_passing.py` | reverse recurrence `G_c = exp(dA_last) G_{c+1} + dyᵀ(exp(dA)·C)` → per-chunk state gradients, `d initial_states`, d`dA_last` (mirror of the fused forward kernel) |
+| `bwd_dcb.py` | diagonal blocks: `dM = dy xᵀ` per head → dCB (summed over the group's heads), intra-chunk d`dA` / d`dt`, dD |
+| `bwd_dx.py` | `dx = w·B Gᵀ + Mᵀ dy + D·dy` (transpose of `chunk_scan`, M built in SMEM and read with `ldmatrix.trans`) |
+| `bwd_dbc.py` | dC and dB: per-head state terms + their d`dA` / d`dt`, then `dCB·B` / `dCBᵀ·C` |
+| `bwd_elementwise.py` · dt | reverse cumsum of d`dA` within each chunk, `dA`, the softplus / clamp / bias chain |
+
+`reference_bwd.py` is the same decomposition in fp32 PyTorch (exact against autograd); every kernel is
+tested against its piece, and the assembled gradients against autograd through `ssd_ref`.
+`mamba_chunk_scan_combined(..., backward="reference")` still differentiates the PyTorch reference.
+
+Backward (ms, RTX 3090, with D, z and dt_bias; `benchmarks/bench_bwd.py`):
+
+| config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd |
+| --- | --- | --- | --- | --- |
+| B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 |
+| B4 L2048 H32 P64 N128 Q128 | **1.19** | 2.06 | **1.86** | 3.04 |
+| B2 L4096 H32 P64 N128 Q256 | **1.33** | 2.06 | **2.06** | 2.94 |
+| B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.09 | **1.24** | 2.70 |
+
+Gradient error against the fp32 reference is the same as Triton's (≈3e-3 relative, from bf16
+operands), except dD (≈1e-3; Triton keeps it in fp32).
 
 ## Performance (RTX 3090, forward with D and z, ms)
 
@@ -69,5 +100,6 @@ What mattered for `chunk_scan` (599 → 254 µs at B4 L2048 Q128; Triton 395 µs
 uv venv && uv pip install -e '.[dev]'
 git clone --depth 1 https://github.com/state-spaces/mamba third_party/mamba   # Triton parity reference
 pytest -q                         # stages vs references, end-to-end vs sequential scan / Triton, autograd, CUDA graphs
-python benchmarks/bench_ssd.py
+python benchmarks/bench_ssd.py    # forward
+python benchmarks/bench_bwd.py    # backward
 ```
