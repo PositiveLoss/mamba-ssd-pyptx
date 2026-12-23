@@ -1,5 +1,10 @@
 # mamba-ssd-pyptx
 
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+![GPU: sm_80+](https://img.shields.io/badge/GPU-NVIDIA%20sm__80%2B-76b900.svg)
+![pyptx 0.1.1](https://img.shields.io/badge/pyptx-0.1.1-orange.svg)
+
 Mamba-2 SSD (`mamba_chunk_scan_combined`), forward and backward, written as handwritten
 [pyptx](https://pyptx.dev) kernels for Ampere-class GPUs (`cp.async` + `ldmatrix` + `mma.sync`,
 `arch="auto"`; developed on an RTX 3090 / sm_86).
@@ -18,94 +23,132 @@ uv pip install "mamba-ssd-pyptx @ git+https://github.com/PositiveLoss/mamba-ssd-
 
 Pin a branch, tag or commit with `@<ref>` after `.git`, e.g. `...mamba-ssd-pyptx.git@main`.
 In a `pyproject.toml` or `requirements.txt`, use the same `mamba-ssd-pyptx @ git+https://...` line.
-The distribution is `mamba-ssd-pyptx`; the import is `mamba_ssd`.
-
-## Kernels
-
-| stage | file | what |
-| --- | --- | --- |
-| 1 | `chunk_cumsum.py` | dt + bias → softplus → clamp, warp-shuffle scan → `dA_cumsum` |
-| 2 | `bmm_chunk.py` | `CB = C Bᵀ` per chunk (mma.sync) |
-| 3 | `chunk_state.py` | chunk end states; `exp(dA_last − dA_t)·dt_t` fused into the B tile in registers |
-| 4 | `state_passing.py` | sequential recurrence over chunks (v4 loads, unrolled ×4) |
-| 5 | `chunk_scan.py` | `exp(dA)·C sᵀ` + `(L∘CB) x` into one accumulator, `+ D·x`, `· silu(z)` |
-
-`fuse_cb=True` skips stage 2: `chunk_scan` recomputes `C Bᵀ` per warp and turns the f32
-accumulator straight into the bf16 A fragment of the second GEMM, so CB never reaches HBM.
+> [!NOTE]
+> The distribution is `mamba-ssd-pyptx`; the import is `mamba_ssd`.
 
 ```python
 from mamba_ssd import mamba_chunk_scan_combined
+
 y = mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size=128, D=D, z=z, dt_bias=dt_bias,
                               dt_softplus=True)                # same signature as mamba_ssm
 ```
 
-Constraints: bf16 `x/B/C/z`; `chunk_size ∈ {64,128,256}`; `headdim % 64 == 0`;
-`dstate ∈ {64,128,256}`; any `seqlen` (padded internally); no `seq_idx`/`cu_seqlens`.
+> [!IMPORTANT]
+> **Supported inputs:** bf16 `x`, `B`, `C`, `z`; `chunk_size` ∈ {64, 128, 256}; `headdim % 64 == 0`;
+> `dstate` ∈ {64, 128, 256}; any `seqlen` (padded internally). `seq_idx` / `cu_seqlens` are not supported.
 
-### Backward
+## The SSD in one page
 
-`ssd_bwd.py` recomputes dt / `dA_cumsum`, CB and the chunk states with the forward kernels (the forward
-saves only its inputs and, with `z`, the pre-gate output), then runs six backward kernels. The scalar
-gradients (dt, A, dt_bias) are accumulated per position as d`dA_cumsum` and d`dt` in two fp32 buffers
-(`red.global.add`) and resolved at the end.
+Per head, with $`x_t \in \mathbb{R}^{P}`$, $`B_t, C_t \in \mathbb{R}^{N}`$ and a scalar decay $`A < 0`$,
+the Mamba-2 SSD is the linear recurrence
+
+```math
+\Delta_t = \operatorname{softplus}(dt_t + b), \qquad
+h_t = e^{\Delta_t A}\, h_{t-1} + \Delta_t\, x_t B_t^{\top} \in \mathbb{R}^{P \times N}, \qquad
+y_t = \bigl(h_t C_t + D\, x_t\bigr) \odot \operatorname{silu}(z_t).
+```
+
+Unrolled, it is one matrix product $`y = M x`$ with a lower-triangular (semiseparable) $`M`$:
+
+```math
+M_{ts} = C_t^{\top} B_s \; e^{a_t - a_s} \; \Delta_s \quad (s \le t), \qquad a_t = \sum_{r \le t} \Delta_r A .
+```
+
+Split the sequence into chunks of $`Q`$ tokens. Blocks on the diagonal of $`M`$ are small and dense;
+blocks below it have rank $`N`$, so they are never built and go through a per-chunk state instead.
+With $`a`$ now the cumulative sum *within* a chunk and $`a_Q`$ its last value, a token $`t`$ in chunk $`c`$ gets
+
+```math
+y_t = \underbrace{\sum_{s \in c,\; s \le t} \bigl(C_t^{\top} B_s\bigr)\, e^{a_t - a_s}\, \Delta_s\, x_s}_{\text{intra-chunk: }(L \,\circ\, C B^{\top})\,(\Delta x)}
+\;+\; \underbrace{e^{a_t}\, h_{c-1} C_t}_{\text{inter-chunk}} \;+\; D\, x_t ,
+```
+
+```math
+s_c = \sum_{t \in c} e^{a_Q - a_t}\, \Delta_t\, x_t B_t^{\top}, \qquad
+h_c = e^{a_Q}\, h_{c-1} + s_c .
+```
+
+The intra-chunk term costs $`O(Q)`$ per token and the inter-chunk term $`O(N)`$, so the whole scan is linear
+in sequence length and almost all of it runs as `mma.sync` GEMMs.
+
+## Forward kernels
+
+| stage | file | computes |
+| :---: | --- | --- |
+| 1 | `chunk_cumsum.py` | $`\Delta = \operatorname{softplus}(dt + b)`$ (clamped), $`a = \operatorname{cumsum}(\Delta A)`$ by warp-shuffle scan |
+| 2 | `bmm_chunk.py` | $`CB = C B^{\top}`$ per chunk |
+| 3 | `chunk_state.py` | chunk states $`s_c`$; the weight $`e^{a_Q - a_t}\Delta_t`$ is fused into the B tile in registers |
+| 4 | `state_passing.py` | $`h_c = e^{a_Q} h_{c-1} + s_c`$, sequential over chunks |
+| 5 | `chunk_scan.py` | $`e^{a_t} h_{c-1} C_t + (L \circ CB)(\Delta x)`$ in one accumulator, $`+\,D x`$, $`\odot\,\operatorname{silu}(z)`$ |
+
+> [!TIP]
+> Stages 3 and 4 run as one kernel by default (`chunk_state_passing.py`; `fuse_state=False` splits them).
+> `fuse_cb=True` skips stage 2: `chunk_scan` recomputes $`C B^{\top}`$ per warp and turns the f32 accumulator
+> straight into the bf16 A fragment of the second GEMM, so CB never reaches HBM.
+
+## Backward kernels
+
+`ssd_bwd.py` recomputes $`\Delta`$, $`a`$, CB and the chunk states with the forward kernels (the forward saves
+only its inputs and, with `z`, the pre-gate output), then runs six backward kernels. The scalar gradients
+($`dt`$, $`A`$, $`b`$) are accumulated per position as $`\partial a`$ and $`\partial\Delta`$ in two fp32
+buffers (`red.global.add`) and resolved at the end.
 
 | file | computes |
 | --- | --- |
-| `bwd_elementwise.py` · dy | `dy = dout·silu(z)`, `dz` (only with z) |
-| `bwd_state_passing.py` | reverse recurrence `G_c = exp(dA_last) G_{c+1} + dyᵀ(exp(dA)·C)` → per-chunk state gradients, `d initial_states`, d`dA_last` (mirror of the fused forward kernel) |
-| `bwd_dcb.py` | diagonal blocks: `dM = dy xᵀ` per head → dCB (summed over the group's heads), intra-chunk d`dA` / d`dt`, dD |
-| `bwd_dx.py` | `dx = w·B Gᵀ + Mᵀ dy + D·dy` (transpose of `chunk_scan`, M built in SMEM and read with `ldmatrix.trans`) |
-| `bwd_dbc.py` | dC and dB: per-head state terms + their d`dA` / d`dt`, then `dCB·B` / `dCBᵀ·C` |
-| `bwd_elementwise.py` · dt | reverse cumsum of d`dA` within each chunk, `dA`, the softplus / clamp / bias chain |
+| `bwd_elementwise.py` · dy | $`dy = d\text{out} \odot \operatorname{silu}(z)`$ and $`dz`$ (only with `z`) |
+| `bwd_state_passing.py` | reverse recurrence $`G_c = e^{a_Q} G_{c+1} + dy^{\top}(e^{a} \odot C)`$ → per-chunk state gradients, $`d\,h_0`$, $`\partial a_Q`$ (mirror of the fused forward kernel) |
+| `bwd_dcb.py` | diagonal blocks: $`dM = dy\, x^{\top}`$ per head → $`dCB`$ (summed over the group's heads), intra-chunk $`\partial a`$ / $`\partial \Delta`$, $`dD`$ |
+| `bwd_dx.py` | $`dx = w \odot (B G^{\top}) + M^{\top} dy + D\, dy`$ (transpose of `chunk_scan`; $`M`$ built in SMEM, read with `ldmatrix.trans`) |
+| `bwd_dbc.py` | $`dC`$, $`dB`$: per-head state terms with their $`\partial a`$ / $`\partial \Delta`$, then $`dCB\,B`$ / $`dCB^{\top} C`$ |
+| `bwd_elementwise.py` · dt | reverse cumsum of $`\partial a`$ within each chunk, $`dA`$, the softplus / clamp / bias chain |
 
-`reference_bwd.py` is the same decomposition in fp32 PyTorch (exact against autograd); every kernel is
-tested against its piece, and the assembled gradients against autograd through `ssd_ref`.
+`reference_bwd.py` is the same decomposition in fp32 PyTorch (exact against autograd). Every kernel is tested
+against its piece, and the assembled gradients against autograd through `ssd_ref`.
 `mamba_chunk_scan_combined(..., backward="reference")` still differentiates the PyTorch reference.
 
-Backward (ms, RTX 3090, with D, z and dt_bias; `benchmarks/bench_bwd.py`):
+> [!NOTE]
+> Gradient error against the fp32 reference matches Triton's (≈ 3·10⁻³ relative, from bf16 operands),
+> except $`dD`$ (≈ 10⁻³; Triton keeps it in fp32).
 
-| config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd |
-| --- | --- | --- | --- | --- |
-| B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 |
-| B4 L2048 H32 P64 N128 Q128 | **1.14** | 2.06 | **1.81** | 3.04 |
-| B2 L4096 H32 P64 N128 Q256 | **1.29** | 2.06 | **2.01** | 2.94 |
-| B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.08 | **1.23** | 2.70 |
+## Performance
 
-`dx_bwd` runs single-buffered with `.minnctapersm 4`: like `chunk_scan`, it is latency-bound, and the
-occupancy gain beats double-buffering (209 → 165 µs at Q128, about 80% of its DRAM floor).
+RTX 3090, with `D`, `z` and `dt_bias`, times in ms (`benchmarks/bench_ssd.py`, `benchmarks/bench_bwd.py`).
+B = batch, L = seqlen, H = heads, P = headdim, N = dstate, Q = chunk size.
 
-Gradient error against the fp32 reference is the same as Triton's (≈3e-3 relative, from bf16
-operands), except dD (≈1e-3; Triton keeps it in fp32).
+**Forward**
 
-## Performance (RTX 3090, forward with D and z, ms)
+| config | pyptx | pyptx + `fuse_cb` | Triton (mamba_ssm) | speedup |
+| --- | ---: | ---: | ---: | ---: |
+| B4 L2048 H32 P64 N128 Q64 | **0.390** | 0.413 | 0.939 | 2.4× |
+| B4 L2048 H32 P64 N128 Q128 | **0.347** | 0.451 | 0.718 | 2.1× |
+| B2 L4096 H32 P64 N128 Q256 | **0.426** | 0.564 | 0.664 | 1.6× |
+| B8 L1024 H24 P64 N64 Q64 | 0.232 | **0.219** | 0.469 | 2.1× |
 
-| config | pyptx | pyptx + fuse_cb | Triton (mamba_ssm) |
-| --- | --- | --- | --- |
-| B4 L2048 H32 P64 N128 Q64 | **0.390** | 0.413 | 0.939 |
-| B4 L2048 H32 P64 N128 Q128 | **0.347** | 0.451 | 0.718 |
-| B2 L4096 H32 P64 N128 Q256 | **0.426** | 0.564 | 0.664 |
-| B8 L1024 H24 P64 N64 Q64 | 0.232 | **0.219** | 0.469 |
+**Backward and training step**
 
-Stages 3 and 4 run as one kernel by default (`chunk_state_passing.py`, `fuse_state=False` to split
-them). On its own, `state_passing` was already at DRAM bandwidth (~830 GB/s, the same as
-`torch.clone`): most of its time was reading the f32 per-chunk states that `chunk_state` had just
-written. The fused kernel walks the chunks of one (batch, head, 64×64 state tile) in order and keeps
-the running state in the f32 `mma` accumulators. `x`, `B`, `dt` and `dA` for the next chunk are
-prefetched (x via double-buffered `cp.async`) while the current chunk's GEMM runs, so only the bf16
-states and the final state reach HBM. Compared with the two kernels (`benchmarks/bench_state_passing.py`)
-it is 1.5–3.2× faster; compared with Triton's chunk_state + state_passing, 1.2–3.8× faster.
+| config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd | speedup (fwd+bwd) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 | 2.0× |
+| B4 L2048 H32 P64 N128 Q128 | **1.14** | 2.06 | **1.81** | 3.04 | 1.7× |
+| B2 L4096 H32 P64 N128 Q256 | **1.29** | 2.06 | **2.01** | 2.94 | 1.5× |
+| B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.08 | **1.23** | 2.70 | 2.2× |
 
-`chunk_scan` (B4 L2048 H32 Q128, with D and z) went 254 → 193 µs in a second pass. It is now within about 10% of the
-DRAM floor for its ~140 MB of unique traffic. The second pass made three changes:
+<details>
+<summary><b>What made it fast</b> (optimization notes)</summary>
 
-- It runs single-buffered with `.maxntid`/`.minnctapersm 5`, which brings it to 96 registers and 18 KB SMEM.
-  This kernel is bound by occupancy and memory latency, so more resident CTAs beat double-buffering.
-  (`.minnctapersm` is ignored by ptxas without `.maxntid`.)
-- `D * x` uses the x rows already staged in SMEM for the last causal block instead of re-reading x.
-- `out_x` (the pre-gate output) is only written when intermediates are requested.
+#### Fused chunk_state + state_passing
 
-What mattered for `chunk_scan` (599 → 254 µs at B4 L2048 Q128; Triton 395 µs), found with
-`benchmarks/ablate_chunk_scan.py`:
+On its own, `state_passing` was already at DRAM bandwidth (~830 GB/s, the same as `torch.clone`): most of
+its time was reading the f32 per-chunk states that `chunk_state` had just written. The fused kernel walks
+the chunks of one (batch, head, 64×64 state tile) in order and keeps the running state in the f32 `mma`
+accumulators. `x`, `B`, `dt` and `dA` for the next chunk are prefetched (x via double-buffered `cp.async`)
+while the current chunk's GEMM runs, so only the bf16 states and the final state reach HBM. Compared with
+the two kernels (`benchmarks/bench_state_passing.py`) it is 1.5–3.2× faster; compared with Triton's
+chunk_state + state_passing, 1.2–3.8× faster.
+
+#### chunk_scan: 599 → 254 → 193 µs (B4 L2048 H32 Q128; Triton 395 µs)
+
+First pass, found with `benchmarks/ablate_chunk_scan.py`:
 
 1. **Grid order:** heads are the fastest grid dimension, so CTAs that read the same CB block and C tile
    run back to back and hit in L2. With heads slowest, the 6 MB L2 had evicted them before the next
@@ -115,9 +158,28 @@ What mattered for `chunk_scan` (599 → 254 µs at B4 L2048 Q128; Triton 395 µs
 3. **Coalesced epilogue:** accumulators go through an f32 SMEM tile, and each thread then handles 8
    consecutive outputs with 16-byte loads and stores, instead of the 4-byte accesses of the fragment layout.
 
-## Tests and benchmark
+Second pass, now within about 10% of the DRAM floor for its ~140 MB of unique traffic:
+
+- Single-buffered with `.maxntid`/`.minnctapersm 5` (96 registers, 18 KB SMEM). The kernel is bound by
+  occupancy and memory latency, so more resident CTAs beat double-buffering.
+- $`D x`$ uses the x rows already staged in SMEM for the last causal block instead of re-reading x.
+- `out_x` (the pre-gate output) is only written when intermediates are requested.
+
+Note that ptxas ignores `.minnctapersm` unless `.maxntid` is also set.
+
+#### Backward
+
+- `dx_bwd` runs single-buffered with `.minnctapersm 4`: like `chunk_scan` it is latency-bound, and the
+  occupancy gain beats double-buffering (209 → 165 µs at Q128, about 80% of its DRAM floor).
+- `state_passing_bwd` uses one dy buffer and 2 CTAs/SM for $`Q \ge 128`$ (180 → 161 µs at Q128); at
+  $`Q = 64`$ it is at its DRAM floor and keeps double-buffering.
+
+</details>
+
+## Development
 
 ```bash
+git clone https://github.com/PositiveLoss/mamba-ssd-pyptx.git && cd mamba-ssd-pyptx
 uv venv && uv pip install -e '.[dev]'   # extras: test, bench, lint (dev = all three)
 pytest -q                         # stages vs references, end-to-end vs sequential scan / Triton, autograd, CUDA graphs
 python benchmarks/bench_ssd.py    # forward
