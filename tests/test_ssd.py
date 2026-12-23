@@ -3,8 +3,8 @@ import pytest
 import torch
 from conftest import make_inputs, rel_err
 
-from mamba_ssd_pyptx import mamba_chunk_scan_combined, ssd_forward, triton_ref
-from mamba_ssd_pyptx import reference as R
+from mamba_ssd import mamba_chunk_scan_combined, ssd_forward, triton_ref
+from mamba_ssd import reference as R
 
 TOL = 1e-2     # bf16 output vs fp32 reference (relative L2)
 

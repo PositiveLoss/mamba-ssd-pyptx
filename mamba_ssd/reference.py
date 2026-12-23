@@ -7,7 +7,7 @@
 * :func:`ssd_ref` — the full ``mamba_chunk_scan_combined`` semantics
   (dt_bias, softplus, dt_limit, D, z, initial states, padding to a whole
   number of chunks) built on :func:`ssd_minimal_discrete`. Differentiable,
-  so it also provides the backward pass for :mod:`mamba_ssd_pyptx.ssd`.
+  so it also provides the backward pass for :mod:`mamba_ssd.ssd`.
 * ``*_stage_ref`` — one reference per stage, with exactly the inputs and
   outputs of the corresponding kernel, for unit tests.
 """

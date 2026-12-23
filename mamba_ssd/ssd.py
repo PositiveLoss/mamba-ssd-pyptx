@@ -6,7 +6,7 @@ By default stages 3 and 4 run as one kernel (``chunk_state_passing``;
 states as an intermediate). With ``fuse_cb=True``, chunk_scan recomputes C @ B^T itself and
 bmm_chunk is skipped.
 
-Backward: :func:`mamba_ssd_pyptx.ssd_bwd.ssd_backward` runs the pyptx
+Backward: :func:`mamba_ssd.ssd_bwd.ssd_backward` runs the pyptx
 backward kernels (``bwd_*.py``) after recomputing dt, CB and the chunk
 states; the forward saves its inputs and, with ``z``, the pre-gate output.
 ``backward="reference"`` differentiates the fp32 PyTorch reference instead.

@@ -15,7 +15,7 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["mamba_ssd_pyptx"]
+packages = ["mamba_ssd"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -50,10 +50,10 @@ ignore = [
 "benchmarks/*" = ["B023"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["mamba_ssd_pyptx"]
+known-first-party = ["mamba_ssd"]
 
 [tool.pyright]
-include = ["mamba_ssd_pyptx", "tests", "benchmarks"]
+include = ["mamba_ssd", "tests", "benchmarks"]
 exclude = ["third_party", ".venv"]
 venvPath = "."
 venv = ".venv"
@@ -65,5 +65,5 @@ reportPossiblyUnboundVariable = "none"
 executionEnvironments = [
     { root = "benchmarks", extraPaths = [".", "benchmarks"], reportPossiblyUnboundVariable = "none" },
     { root = "tests", extraPaths = [".", "tests"], reportPossiblyUnboundVariable = "none" },
-    { root = "mamba_ssd_pyptx", extraPaths = ["."], reportPossiblyUnboundVariable = "none" },
+    { root = "mamba_ssd", extraPaths = ["."], reportPossiblyUnboundVariable = "none" },
 ]

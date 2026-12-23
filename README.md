@@ -16,7 +16,7 @@ Mamba-2 SSD (`mamba_chunk_scan_combined`), forward and backward, written as hand
 accumulator straight into the bf16 A fragment of the second GEMM, so CB never reaches HBM.
 
 ```python
-from mamba_ssd_pyptx import mamba_chunk_scan_combined
+from mamba_ssd import mamba_chunk_scan_combined
 y = mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size=128, D=D, z=z, dt_bias=dt_bias,
                               dt_softplus=True)                # same signature as mamba_ssm
 ```
@@ -111,7 +111,7 @@ Lint and type-check (config in `pyproject.toml`; both run clean):
 
 ```bash
 ruff check .        # pycodestyle, pyflakes, isort, bugbear, pyupgrade, simplify, ...
-pyright             # standard mode over mamba_ssd_pyptx/, tests/, benchmarks/
+pyright             # standard mode over mamba_ssd/, tests/, benchmarks/
 ```
 
 ## License

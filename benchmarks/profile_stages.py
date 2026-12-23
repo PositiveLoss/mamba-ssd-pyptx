@@ -4,7 +4,7 @@ from typing import Any
 import torch
 from torch.profiler import ProfilerActivity, profile
 
-from mamba_ssd_pyptx import ssd_forward, triton_ref
+from mamba_ssd import ssd_forward, triton_ref
 
 Bz, L, H, P, G, N, Q = 4, 2048, 32, 64, 1, 128, 128
 

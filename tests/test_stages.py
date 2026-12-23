@@ -3,7 +3,7 @@ import pytest
 import torch
 from conftest import make_inputs, rel_err
 
-from mamba_ssd_pyptx import (
+from mamba_ssd import (
     build_bmm_chunk,
     build_chunk_cumsum,
     build_chunk_scan,
@@ -11,7 +11,7 @@ from mamba_ssd_pyptx import (
     build_chunk_state_passing,
     build_state_passing,
 )
-from mamba_ssd_pyptx import reference as R
+from mamba_ssd import reference as R
 
 SHAPES = [  # (Bz, L, H, P, G, N, Q)
     (2, 256, 4, 64, 1, 64, 64),

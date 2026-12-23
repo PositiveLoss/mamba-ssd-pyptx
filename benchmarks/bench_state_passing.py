@@ -5,8 +5,8 @@
 import torch
 from bench_chunk_scan import bench
 
-from mamba_ssd_pyptx import build_chunk_state, build_state_passing, ssd_forward, triton_ref
-from mamba_ssd_pyptx.chunk_state_passing import build_chunk_state_passing
+from mamba_ssd import build_chunk_state, build_state_passing, ssd_forward, triton_ref
+from mamba_ssd.chunk_state_passing import build_chunk_state_passing
 
 CONFIGS = [(4, 2048, 32, 64, 1, 128, 128), (4, 2048, 32, 64, 1, 128, 64),
            (2, 4096, 32, 64, 1, 128, 256), (8, 1024, 24, 64, 1, 64, 64),

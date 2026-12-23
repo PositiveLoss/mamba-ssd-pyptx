@@ -6,8 +6,8 @@ import torch
 from conftest import make_inputs, rel_err
 from einops import rearrange
 
-import mamba_ssd_pyptx.reference_bwd as RB
-from mamba_ssd_pyptx import (
+import mamba_ssd.reference_bwd as RB
+from mamba_ssd import (
     build_dbc_bwd,
     build_dcb_bwd,
     build_dt_bwd,
@@ -17,7 +17,7 @@ from mamba_ssd_pyptx import (
     mamba_chunk_scan_combined,
     ssd_forward,
 )
-from mamba_ssd_pyptx.reference import process_dt, ssd_ref
+from mamba_ssd.reference import process_dt, ssd_ref
 
 SHAPES = [  # Bz, L, H, P, G, N, Q
     (2, 256, 4, 64, 1, 64, 64),

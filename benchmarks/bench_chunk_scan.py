@@ -6,7 +6,7 @@ import sys
 
 import torch
 
-from mamba_ssd_pyptx import build_chunk_scan, ssd_forward, triton_ref
+from mamba_ssd import build_chunk_scan, ssd_forward, triton_ref
 
 Bz, L, H, P, G, N, Q = 4, 2048, 32, 64, 1, 128, 128
 

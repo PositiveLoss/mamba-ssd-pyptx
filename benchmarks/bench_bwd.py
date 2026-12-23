@@ -7,7 +7,7 @@ from typing import Any
 import torch
 from bench_ssd import CONFIGS, bench
 
-from mamba_ssd_pyptx import mamba_chunk_scan_combined, ssd_backward, ssd_forward, triton_ref
+from mamba_ssd import mamba_chunk_scan_combined, ssd_backward, ssd_forward, triton_ref
 
 
 def main():

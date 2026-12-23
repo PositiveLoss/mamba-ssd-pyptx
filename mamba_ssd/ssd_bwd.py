@@ -10,7 +10,7 @@ each chunk. Then:
     dC, dB       bwd_dbc                             (+ ddA, ddt)
     ddt, dA, dbias   bwd_elementwise.build_dt_bwd    reverse cumsum + dt chain
 
-See :mod:`mamba_ssd_pyptx.reference_bwd` for the math.
+See :mod:`mamba_ssd.reference_bwd` for the math.
 """
 from __future__ import annotations
 

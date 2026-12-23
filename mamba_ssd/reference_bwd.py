@@ -3,7 +3,7 @@
 The backward kernels split the gradient into the pieces below; this module
 computes the same pieces in fp32 so each kernel can be tested on its own,
 and the composition is checked against autograd through
-:func:`mamba_ssd_pyptx.reference.ssd_ref`.
+:func:`mamba_ssd.reference.ssd_ref`.
 
 Per (batch b, chunk c, head h), with a = dA_cumsum, a_last = a[Q-1],
 s = state entering the chunk, G = dL/d(state leaving the chunk):

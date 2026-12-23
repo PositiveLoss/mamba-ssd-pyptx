@@ -9,7 +9,7 @@ on purpose; only the timings matter.
 import torch
 from bench_chunk_scan import Bz, G, H, L, N, P, Q, bench
 
-from mamba_ssd_pyptx import build_chunk_scan, ssd_forward
+from mamba_ssd import build_chunk_scan, ssd_forward
 
 
 def main():
