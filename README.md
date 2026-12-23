@@ -4,6 +4,22 @@ Mamba-2 SSD (`mamba_chunk_scan_combined`), forward and backward, written as hand
 [pyptx](https://pyptx.dev) kernels for Ampere-class GPUs (`cp.async` + `ldmatrix` + `mma.sync`,
 `arch="auto"`; developed on an RTX 3090 / sm_86).
 
+## Install
+
+Straight from GitHub (needs an NVIDIA GPU, sm_80 or newer, and a CUDA build of PyTorch):
+
+```bash
+pip install "mamba-ssd-pyptx @ git+https://github.com/PositiveLoss/mamba-ssd-pyptx.git"
+# or with uv
+uv pip install "mamba-ssd-pyptx @ git+https://github.com/PositiveLoss/mamba-ssd-pyptx.git"
+```
+
+Pin a branch, tag or commit with `@<ref>` after `.git`, e.g. `...mamba-ssd-pyptx.git@main`.
+In a `pyproject.toml` or `requirements.txt`, use the same `mamba-ssd-pyptx @ git+https://...` line.
+The distribution is `mamba-ssd-pyptx`; the import is `mamba_ssd`.
+
+## Kernels
+
 | stage | file | what |
 | --- | --- | --- |
 | 1 | `chunk_cumsum.py` | dt + bias → softplus → clamp, warp-shuffle scan → `dA_cumsum` |
@@ -100,8 +116,7 @@ What mattered for `chunk_scan` (599 → 254 µs at B4 L2048 Q128; Triton 395 µs
 ## Tests and benchmark
 
 ```bash
-uv venv && uv pip install -e '.[dev]'
-git clone --depth 1 https://github.com/state-spaces/mamba third_party/mamba   # Triton parity reference
+uv venv && uv pip install -e '.[dev]'   # extras: test, bench, lint (dev = all three)
 pytest -q                         # stages vs references, end-to-end vs sequential scan / Triton, autograd, CUDA graphs
 python benchmarks/bench_ssd.py    # forward
 python benchmarks/bench_bwd.py    # backward

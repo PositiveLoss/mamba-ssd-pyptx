@@ -1,24 +1,57 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "mamba-ssd-pyptx"
 version = "0.1.0"
 description = "Mamba-2 SSD (mamba_chunk_scan_combined) forward and backward as handwritten pyptx kernels"
+readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Yehor Smoliakov" }]
-dependencies = ["pyptx[torch]==0.1.1", "torch>=2.4", "einops"]
+keywords = ["mamba", "mamba2", "ssd", "state-space-model", "cuda", "ptx", "pyptx", "gpu-kernels", "pytorch"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+# pyptx is pinned exactly: the kernels rely on its 0.1.x DSL and PTX emission
+dependencies = ["pyptx[torch]==0.1.1", "torch>=2.4", "einops>=0.7"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ninja", "triton", "packaging", "ruff", "pyright"]
+test = ["pytest>=8"]
+# Triton reference kernels (mamba_ssm's, loaded from third_party/mamba) for the benchmarks
+bench = ["triton>=3.0", "packaging", "ninja"]
+lint = ["ruff>=0.6", "pyright>=1.1.380"]
+dev = ["mamba-ssd-pyptx[test,bench,lint]"]
 
-[build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
+[project.urls]
+Homepage = "https://github.com/PositiveLoss/mamba-ssd-pyptx"
+Repository = "https://github.com/PositiveLoss/mamba-ssd-pyptx"
+Issues = "https://github.com/PositiveLoss/mamba-ssd-pyptx/issues"
 
 [tool.setuptools]
 packages = ["mamba_ssd"]
 
+[tool.setuptools.package-data]
+mamba_ssd = ["py.typed"]
+
 [tool.pytest.ini_options]
+minversion = "8.0"
 testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+xfail_strict = true
 filterwarnings = ["ignore:No spec registered for 'mma.sync"]
 
 [tool.ruff]
