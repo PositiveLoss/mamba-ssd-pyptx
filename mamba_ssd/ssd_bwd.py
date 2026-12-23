@@ -19,7 +19,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from ._lib import ensure_cuda_context
+from ._lib import ensure_cuda_context, pad_dt
 from .bmm_chunk import build_bmm_chunk
 from .bwd_dbc import build_dbc_bwd
 from .bwd_dcb import build_dcb_bwd
@@ -64,7 +64,7 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
         return t.contiguous()
 
     xp, Bp, Cp = prep(x, torch.bfloat16), prep(B, torch.bfloat16), prep(C, torch.bfloat16)
-    dtp = prep(dt, torch.float32)
+    dtp, L_valid = pad_dt(dt, pad, dt_limit[0])
     A32 = A.float().contiguous()
     if dout is None:
         dout = torch.zeros(Bz, L, H, P, device=dev, dtype=torch.bfloat16)
@@ -73,7 +73,7 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
 
     # ---- recompute ----
     k1 = build_chunk_cumsum(Bz, Lp, H, Q, has_bias=bias is not None, softplus=bool(dt_softplus),
-                            dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L)
+                            dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L_valid)
     dt_out, dA_cs = k1(dtp, A32, *([bias] if bias is not None else []))
     CB = build_bmm_chunk(Bz, Lp, G, N, Q)(Cp, Bp)
     init = initial_states.float().contiguous() if initial_states is not None else None
@@ -122,7 +122,7 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
     dA = torch.zeros(H, device=dev)
     dbias = torch.zeros(H, device=dev) if bias is not None else None
     kdt = build_dt_bwd(Bz, Lp, H, Q, has_bias=bias is not None, softplus=bool(dt_softplus),
-                       dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L)
+                       dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L_valid)
     ddt_raw = kdt(ddA, ddt, dt_out, dtp, A32, *([bias] if bias is not None else []), dA,
                   *([dbias] if dbias is not None else []))
 

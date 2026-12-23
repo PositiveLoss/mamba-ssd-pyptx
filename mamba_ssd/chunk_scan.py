@@ -31,11 +31,10 @@ m16k16 A-fragment layout), so CB never touches HBM.
 """
 from __future__ import annotations
 
-import functools
-
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred, u32
 
+from ._cache import cached_build
 from ._lib import (
     LOG2E,
     WarpMma,
@@ -54,7 +53,7 @@ from ._lib import (
 THREADS = 128
 
 
-@functools.cache
+@cached_build
 def build_chunk_scan(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
                      has_D: bool, has_z: bool, fuse_cb: bool = False, stages: int | None = None,
                      store_out_x: bool = True, min_ctas: int | None = None,

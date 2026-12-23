@@ -17,11 +17,10 @@ zeroed by the caller either way: tiles above the diagonal are never written).
 """
 from __future__ import annotations
 
-import functools
-
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b16, bf16, f32, pred, u32
 
+from ._cache import cached_build
 from ._lib import (
     LOG2E,
     WarpMma,
@@ -40,7 +39,7 @@ from ._lib import (
 THREADS = 128
 
 
-@functools.cache
+@cached_build
 def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 1,
                   has_dD: bool = False, min_ctas: int = 0):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and H % G == 0

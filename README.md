@@ -37,6 +37,14 @@ y = mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size=128, D=D, z=z, dt_bias=
 > **Supported inputs:** bf16 `x`, `B`, `C`, `z`; `chunk_size` ∈ {64, 128, 256}; `headdim % 64 == 0`;
 > `dstate` ∈ {64, 128, 256}; any `seqlen` (padded internally). `seq_idx` / `cu_seqlens` are not supported.
 
+> [!NOTE]
+> **Compilation.** Each kernel is specialized on its shapes and traced into PTX on first use (about 250 ms for
+> the forward and backward of a new shape). Specializations depend on the batch size and the length *rounded up
+> to the chunk size*, not on the exact length (the padded tail of `dt` is filled with a value that softplus and
+> the `dt_min = 0` clamp turn into an exact 0; with `dt_min > 0` the tail is masked in the kernels instead, per
+> exact length). The traced PTX is kept on disk in `~/.cache/mamba_ssd` (`MAMBA_SSD_CACHE_DIR` moves it,
+> `MAMBA_SSD_DISK_CACHE=0` turns it off), so a later process with the same shapes starts without tracing.
+
 ## The SSD in one page
 
 Per head, with $`x_t \in \mathbb{R}^{P}`$, $`B_t, C_t \in \mathbb{R}^{N}`$ and a scalar decay $`A < 0`$,

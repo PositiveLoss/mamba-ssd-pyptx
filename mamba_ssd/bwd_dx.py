@@ -16,11 +16,10 @@ Defaults (RTX 3090): part 1 single-buffered (18 KB SMEM) with ptxas asked for
 """
 from __future__ import annotations
 
-import functools
-
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32, pred
 
+from ._cache import cached_build
 from ._lib import (
     LOG2E,
     WarpMma,
@@ -38,7 +37,7 @@ from ._lib import (
 THREADS = 128
 
 
-@functools.cache
+@cached_build
 def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has_D: bool,
                  stages: int = 1, min_ctas: int = 4):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0

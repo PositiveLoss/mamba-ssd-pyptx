@@ -19,6 +19,7 @@ from typing import Any, Literal, overload
 import torch
 import torch.nn.functional as F
 
+from ._lib import pad_dt
 from .bmm_chunk import build_bmm_chunk
 from .chunk_cumsum import build_chunk_cumsum
 from .chunk_scan import build_chunk_scan
@@ -100,12 +101,12 @@ def ssd_forward(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_si
     Bp = prep(B, torch.bfloat16)
     Cp = prep(C, torch.bfloat16)
     zp = prep(z, torch.bfloat16) if z is not None else None
-    dtp = prep(dt, torch.float32)
+    dtp, L_valid = pad_dt(dt, pad, dt_limit[0])
     A32 = A.float().contiguous()
 
     # 1. dt preprocessing + intra-chunk cumulative decay
     k1 = build_chunk_cumsum(Bz, Lp, H, Q, has_bias=dt_bias is not None, softplus=bool(dt_softplus),
-                            dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L)
+                            dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L_valid)
     if dt_bias is not None:
         dt_out, dA_cs = k1(dtp, A32, dt_bias.float().contiguous())
     else:

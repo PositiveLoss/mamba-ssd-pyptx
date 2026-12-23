@@ -13,18 +13,18 @@
 """
 from __future__ import annotations
 
-import functools
 import math
 
 from pyptx import Tile, kernel, ptx, reg
 from pyptx.types import b32, bf16, f32, pred
 
+from ._cache import cached_build
 from ._lib import LN2, LOG2E, bf16x2_to_f32, fimm, gaddr, make_entry, sreg
 
 THREADS = 128
 
 
-@functools.cache
+@cached_build
 def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, rows_per_cta: int):
     """Grid: column groups of 8 (16 bytes) x row slabs. Each thread owns 8 fixed columns."""
     assert has_z or has_D
@@ -124,7 +124,7 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
     )(entry)
 
 
-@functools.cache
+@cached_build
 def build_dt_bwd(Bz: int, L: int, H: int, Q: int, *, has_bias: bool, softplus: bool,
                  dt_min: float, dt_max: float, L_valid: int):
     assert Q % 32 == 0 and L % Q == 0

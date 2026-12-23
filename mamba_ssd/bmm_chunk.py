@@ -13,17 +13,16 @@ with ``cp.async`` in one shot (dstate <= 256 keeps that under 70 KB).
 """
 from __future__ import annotations
 
-import functools
-
 from pyptx import Tile, kernel, ptx, smem
 from pyptx.types import bf16, f32
 
+from ._cache import cached_build
 from ._lib import WarpMma, cp_async_tile, gaddr, ldsm_lane_offset, smem_stride, sreg, udiv
 
 THREADS = 128
 
 
-@functools.cache
+@cached_build
 def build_bmm_chunk(Bz: int, L: int, G: int, N: int, Q: int, *, causal: bool = False):
     assert Q % 64 == 0 and L % Q == 0 and N % 64 == 0
     NC = L // Q

@@ -13,18 +13,17 @@ latencies overlap.
 """
 from __future__ import annotations
 
-import functools
-
 from pyptx import Tile, kernel, ptx, reg
 from pyptx.types import b32, b64, bf16, f32
 
+from ._cache import cached_build
 from ._lib import LOG2E, fimm, gaddr, make_entry, sreg, zero_fill
 
 THREADS = 128
 VEC = 4
 
 
-@functools.cache
+@cached_build
 def build_state_passing(Bz: int, NC: int, H: int, D: int, Q: int, *, has_init: bool):
     """``D`` is the flattened state size headdim * dstate."""
     assert D % (THREADS * VEC) == 0

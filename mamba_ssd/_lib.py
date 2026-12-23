@@ -285,6 +285,28 @@ def xor_sum(val, masks) -> None:
         ptx.inst.add.f32(val, val, tf)
 
 
+# dt value for the padded tail of a sequence: softplus and the clamp at dt_min = 0 both turn it into an exact
+# 0 (as do their gradients), so the tail neither decays nor feeds the state, like masking it would.
+DT_PAD = -1e30
+
+
+def pad_dt(dt, pad: int, dt_min: float):
+    """``dt`` as contiguous f32 padded with ``pad`` positions, and the ``L_valid`` to build the kernels with.
+
+    With ``dt_min == 0`` (the default limit) the tail is filled with :data:`DT_PAD` and ``L_valid`` is the
+    padded length, so the kernels do not depend on the exact sequence length and one build serves every
+    length of the same chunk count. Otherwise the tail is masked inside the kernels (``L_valid`` = length).
+    """
+    import torch.nn.functional as F
+    dt = dt.float()
+    length = dt.shape[1]
+    if not pad:
+        return dt.contiguous(), length
+    if float(dt_min) == 0.0:
+        return F.pad(dt, (0, 0, 0, pad), value=DT_PAD).contiguous(), length + pad
+    return F.pad(dt, (0, 0, 0, pad)).contiguous(), length
+
+
 _libcuda = None
 
 

@@ -11,18 +11,18 @@ lanes before it.
 """
 from __future__ import annotations
 
-import functools
 import math
 
 from pyptx import Tile, kernel, ptx, reg
 from pyptx.types import f32, pred
 
+from ._cache import cached_build
 from ._lib import LN2, LOG2E, fimm, gaddr, make_entry, sreg
 
 WARPS = 4
 
 
-@functools.cache
+@cached_build
 def build_chunk_cumsum(Bz: int, L: int, H: int, Q: int, *, has_bias: bool,
                        softplus: bool, dt_min: float, dt_max: float,
                        L_valid: int):

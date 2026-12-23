@@ -21,11 +21,10 @@ at once (Q <= 256 keeps that under 74 KB).
 """
 from __future__ import annotations
 
-import functools
-
 from pyptx import Tile, kernel, ptx, reg, smem
 from pyptx.types import b32, bf16, f32
 
+from ._cache import cached_build
 from ._lib import (
     LOG2E,
     WarpMma,
@@ -42,7 +41,7 @@ from ._lib import (
 THREADS = 128
 
 
-@functools.cache
+@cached_build
 def build_chunk_state(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
