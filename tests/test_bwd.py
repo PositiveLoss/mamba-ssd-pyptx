@@ -266,3 +266,63 @@ def test_save_intermediates_final_only(use_cache):
     dx = torch.autograd.grad(fin.sum(), x)[0]
     _, rf = ssd_ref(**t, **kw, chunk_size=64, dt_softplus=True)
     assert rel_err(dx, torch.autograd.grad(rf.sum(), x)[0]) < 1e-2
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=ids)
+def test_scalar_D_trace(shape):
+    """Include multiple P tiles, odd head counts and head splits."""
+    b, length, h, p, g, _, q = shape
+    t, _, im, dy, _ = _setup(shape)
+    a, d, cb = im["dA_cumsum"], im["dt"], im["CB"]
+    dd = torch.zeros(h, device="cuda")
+    hs = 2 if (h // g) % 2 == 0 else 1
+    build_dcb_bwd(b, length, h, p, g, q, HS=hs, has_dD=True, scalar_D=True)(
+        dy, t["x"], d, a, cb, torch.zeros_like(cb), torch.zeros_like(a), torch.zeros_like(a), dd)
+    ref = (dy.double() * t["x"].double()).sum((0, 1, 3))
+    assert rel_err(dd, ref) < 1e-5
+
+
+@pytest.mark.parametrize("save", [False, True])
+@pytest.mark.parametrize("gate,want_z", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("q,length,fuse", [(64, 37, False), (128, 384, True), (256, 511, False)])
+def test_x_path(save, gate, want_z, q, length, fuse, monkeypatch):
+    """Compare dx and optional dz bitwise to full BPTT. Never call unrelated stages."""
+    import mamba_ssd.ssd_bwd as bwd
+
+    t, kw = make_inputs(2, length, 4, 128, 2, 128, seed=52, D="hp", z=gate, bias=True, init=True)
+    full = {k: v.requires_grad_() for k, v in {**t, **kw}.items()}
+    opts: dict[str, Any] = dict(chunk_size=q, dt_softplus=True, dt_limit=(0.01, 2.0),
+                                fuse_cb=fuse, return_final_states=True)
+    y0, f0 = mamba_chunk_scan_combined(**full, **opts)
+    go, gf = torch.randn_like(y0), torch.randn_like(f0)
+    ref = torch.autograd.grad((y0, f0), list(full.values()), (go, gf))
+    target = ("x", "z") if want_z else ("x",)
+    wanted = {k: v.detach().requires_grad_(k in target) for k, v in full.items()}
+
+    def unused(*args, **kwargs):
+        pytest.fail("unexpected launch for frozen coefficients")
+
+    for name in ("build_chunk_state_passing", "build_dcb_bwd", "build_dbc_bwd", "build_dt_bwd"):
+        monkeypatch.setattr(bwd, name, unused)
+    y, f = mamba_chunk_scan_combined(**wanted, **opts, save_intermediates=save)
+    assert torch.equal(y, y0) and torch.equal(f, f0)
+    cur = torch.autograd.grad((y, f), [wanted[k] for k in target], (go, gf))
+    for k, a in zip(target, cur, strict=True):
+        assert torch.equal(a, ref[list(full).index(k)])
+
+
+@pytest.mark.parametrize("length", [128, 129])
+def test_cached_strided_views(length):
+    t, kw = make_inputs(2, length, 4, 64, 2, 64, D="h", z=True, bias=True)
+    joined = torch.cat((t["x"], kw["z"]), dim=-1).requires_grad_()
+    t["x"], kw["z"] = joined.chunk(2, dim=-1)
+    assert not t["x"].is_contiguous()
+    t["dt"].requires_grad_()
+    grad = torch.randn_like(t["x"])
+
+    def run(save):
+        y = mamba_chunk_scan_combined(**t, **kw, chunk_size=128, dt_softplus=True, save_intermediates=save)
+        return torch.autograd.grad(y, (joined, t["dt"]), grad)
+
+    for actual, expected in zip(run(True), run(False), strict=True):
+        assert rel_err(actual, expected) < 1e-4

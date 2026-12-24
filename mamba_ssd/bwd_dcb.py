@@ -8,6 +8,7 @@ jb <= ib) of the Q x Q chunk, looping over the group's heads h:
     dCB      += dME * dt_j                               (summed over heads)
     ddA_h[i] += sum_j dME CB dt_j;   ddA_h[j] -= sum_i dME CB dt_j
     ddt_h[j] += sum_i dME CB
+    dD[h]     += sum_i dM[i, i]                          (scalar D per head)
     dD[h, p]  += sum_i dy[i, p] x[i, p]                  (``has_dD``; on diagonal tiles)
 
 ``ddA`` / ``ddt`` are fp32 (b, h, c, Q) accumulators updated in place with
@@ -41,7 +42,8 @@ THREADS = 128
 
 @cached_build
 def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 1,
-                  has_dD: bool = False, min_ctas: int = 0):
+                  has_dD: bool = False, min_ctas: int = 0, scalar_D: bool = False):
+    assert not scalar_D or has_dD
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and H % G == 0
     NC = L // Q
     HPG = H // G
@@ -56,12 +58,14 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
     UNR = 1 if NPB % 2 == 0 else (2 if HPS % 2 == 0 else 1)
     stages = 2 if (NPB * UNR) % 2 == 0 else 1
     SRED = 2 * stages * TILE
-    SMEM = SRED + 2 * 4 * 64 * 4
+    SMEM = SRED + 4 * 64 * 4
 
     in_specs = (Tile(Bz, L, H, P, bf16), Tile(Bz, L, H, P, bf16), Tile(Bz, H, NC, Q, f32),
                 Tile(Bz, H, NC, Q, f32), Tile(Bz, NC, G, Q, Q, f32),
                 Tile(Bz, NC, G, Q, Q, f32), Tile(Bz, H, NC, Q, f32), Tile(Bz, H, NC, Q, f32))
-    if has_dD:
+    if scalar_D:
+        in_specs = (*in_specs, Tile(H, f32))
+    elif has_dD:
         in_specs = (*in_specs, Tile(H, P, f32))          # dD accumulator: sum over rows of dy * x
 
     def body(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD):
@@ -123,13 +127,15 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
         g_aj = gaddr(pcs, dtc0 + j_glob, 4)
         g_dtj = gaddr(pdt, dtc0 + j_glob, 4)
         g_ddA_i = gaddr(pdda, dtc0 + i_glob, 4)
-        # column reduction: thread t -> quantity t >> 6 (0: ddA, 1: ddt), column t & 63
-        col_q = tid >> 6
+        # Each column shares dt_j. Reduce ddt once, then use -dt_j * ddt_j for ddA.
+        col_owner = tid < 64
         col_j = tid & 63
         g_col = gaddr(pdda, dtc0 + (jb << 6) + col_j, 4)       # ddA row; ddt at a fixed offset
         g_col_t = gaddr(pddt, dtc0 + (jb << 6) + col_j, 4)
-        s_red_w = s0 + (SRED + (warp * 64 + c_loc) * 4)         # [q][warp][64] f32
-        s_red_r = s0 + (SRED + (col_q * 4 * 64 + col_j) * 4)
+        g_col_dt = gaddr(pdt, dtc0 + (jb << 6) + col_j, 4)
+        col_dt = reg.scalar(f32)
+        s_red_w = s0 + (SRED + (warp * 64 + c_loc) * 4)         # [warp][64] f32
+        s_red_r = s0 + (SRED + (col_j) * 4)
 
         mm = WarpMma(nfrag=8)
         dcb = reg.array(f32, 32)
@@ -140,7 +146,6 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
         e = reg.scalar(f32)
         u = reg.scalar(f32)
         rowR = reg.array(f32, 2)
-        colR = reg.array(f32, 16)
         colT = reg.array(f32, 16)
         red4 = reg.array(f32, 4)
         msk = reg.scalar(pred)
@@ -149,7 +154,18 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
         ptx.inst.setp.eq.u32(lane_t0, tig, 0)
         ptx.inst.setp.eq.u32(lane_g0, gid, 0)
         it_next = reg.scalar(u32, init=1)
-        if dD is not None:
+        if scalar_D:
+            # For D[h], sum the diagonal of the existing dy @ x.T tile.
+            # Row = 16*warp + gid + 8*r, column = 8*nf + 2*tig + ee.
+            # On the diagonal nf = 2*warp+r and gid = 2*tig+ee.
+            diag = reg.scalar(pred)
+            ptx.inst.setp.eq.u32(diag, ib, jb)
+            trace_lanes = [gid == (tig << 1) + ee for ee in range(2)]
+            match_warp = [warp == w for w in range(4)]
+            g_dD = gaddr(pdD, h0, 4)
+            ddv = reg.scalar(f32)
+            part = reg.scalar(f32)
+        elif dD is not None:
             # dD on diagonal tiles (ib == jb): the SMEM dy and x tiles hold the same rows.
             # thread -> column tid & 63, rows 32 * (tid >> 6) .. + 32
             diag = reg.scalar(pred)
@@ -174,6 +190,7 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
 
         def head_scalars(u_h: int):
             o = u_h * NC * Q * 4
+            ptx.inst.ld.global_.f32(col_dt, ptx.addr(g_col_dt, o))
             for r in range(2):
                 ptx.inst.ld.global_.f32(ai[r], ptx.addr(g_ai, o + r * 32))
             for nf in range(8):
@@ -184,7 +201,6 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
 
         def head_epilogue(u_h: int):
             zero_fill(rowR)
-            zero_fill(colR)
             zero_fill(colT)
             for nf in range(8):
                 for q in range(4):
@@ -203,20 +219,17 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                     ptx.inst.add.f32(colT[2 * nf + ee], colT[2 * nf + ee], u)
                     ptx.inst.mul.f32(u, u, dtj[2 * nf + ee])              # R
                     ptx.inst.add.f32(rowR[r], rowR[r], u)
-                    ptx.inst.add.f32(colR[2 * nf + ee], colR[2 * nf + ee], u)
             o = u_h * NC * Q * 4
             for r in range(2):
                 xor_sum(rowR[r], (1, 2))
                 ptx.inst.red.global_.add.f32(ptx.addr(g_ddA_i, o + r * 32), rowR[r], pred=lane_t0)
             for k in range(16):
-                xor_sum(colR[k], (4, 8, 16))
                 xor_sum(colT[k], (4, 8, 16))
             for nf in range(8):
                 for ee in range(2):
                     k = 2 * nf + ee
                     so = (nf * 8 + ee) * 4
-                    ptx.inst.st.shared.f32(ptx.addr(s_red_w, so) if so else ptx.addr(s_red_w), colR[k], pred=lane_g0)
-                    ptx.inst.st.shared.f32(ptx.addr(s_red_w, so + 4 * 64 * 4), colT[k], pred=lane_g0)
+                    ptx.inst.st.shared.f32(ptx.addr(s_red_w, so), colT[k], pred=lane_g0)
             ptx.bar.sync(0)
             for w in range(4):
                 so = w * 64 * 4
@@ -224,14 +237,10 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
             ptx.inst.add.f32(red4[0], red4[0], red4[1])
             ptx.inst.add.f32(red4[2], red4[2], red4[3])
             ptx.inst.add.f32(red4[0], red4[0], red4[2])
-            isR = reg.scalar(pred)
-            ptx.inst.setp.eq.u32(isR, col_q, 0)
-            negv = reg.scalar(f32)
-            ptx.inst.neg.f32(negv, red4[0])
-            ptx.inst.red.global_.add.f32(ptx.addr(g_col, o) if o else ptx.addr(g_col), negv, pred=isR)
-            isT = reg.scalar(pred)
-            ptx.inst.setp.ne.u32(isT, col_q, 0)
-            ptx.inst.red.global_.add.f32(ptx.addr(g_col_t, o) if o else ptx.addr(g_col_t), red4[0], pred=isT)
+            ptx.inst.red.global_.add.f32(ptx.addr(g_col_t, o), red4[0], pred=col_owner)
+            ptx.inst.mul.f32(red4[0], red4[0], col_dt)
+            ptx.inst.neg.f32(red4[0], red4[0])
+            ptx.inst.red.global_.add.f32(ptx.addr(g_col, o), red4[0], pred=col_owner)
 
         NI = UNR * NPB                           # items per loop iteration
         issue(0, 0)
@@ -253,7 +262,17 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                     ptx.cp.async_.wait_group(0)
                 ptx.bar.sync(0)
                 mm.gemm(a_addr[buf], "a_mk", S, b_addr[buf], "b_nk", S, ksteps=4)
-                if dD is not None:
+                if scalar_D and pb == NPB - 1:
+                    with ptx.if_(diag):
+                        ptx.inst.mov.f32(ddv, fimm(0.0))
+                        for ee in range(2):
+                            for w in range(4):
+                                ptx.inst.add.f32(part, mm.acc[8 * w + ee], mm.acc[8 * w + 6 + ee],
+                                                 pred=match_warp[w])
+                            ptx.inst.mov.f32(ddv, part, pred=trace_lanes[ee])
+                        ptx.warp.reduce_sum(ddv)
+                        ptx.inst.red.global_.add.f32(ptx.addr(g_dD, u_h * 4), ddv, pred=lane == 0)
+                elif dD is not None and not scalar_D:
                     with ptx.if_(diag):
                         ptx.inst.mov.f32(ddv, fimm(0.0))
                         for rr in range(32):
@@ -276,10 +295,10 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
             # advance every per-head stream by UNR heads
             for ptr in (load_dy.gptr, load_x.gptr):
                 ptx.inst.add.s64(ptr, ptr, UNR * P * 2)
-            for ptr in (g_ai, g_aj, g_dtj, g_ddA_i, g_col, g_col_t):
+            for ptr in (g_ai, g_aj, g_dtj, g_ddA_i, g_col, g_col_t, g_col_dt):
                 ptx.inst.add.s64(ptr, ptr, UNR * NC * Q * 4)
             if dD is not None:
-                ptx.inst.add.s64(g_dD, g_dD, UNR * P * 4)
+                ptx.inst.add.s64(g_dD, g_dD, UNR * (1 if scalar_D else P) * 4)
             ptx.inst.add.u32(it_next, it_next, 1)
 
         # dCB tile

@@ -19,33 +19,42 @@ from pyptx import Tile, kernel, ptx, reg
 from pyptx.types import b32, bf16, f32, pred
 
 from ._cache import cached_build
-from ._lib import LN2, LOG2E, bf16x2_to_f32, fimm, gaddr, make_entry, sreg
+from ._lib import LN2, LOG2E, bf16x2_to_f32, fimm, gaddr, make_entry, silu_, sreg
 
 THREADS = 128
 
 
 @cached_build
-def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, rows_per_cta: int):
+def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, rows_per_cta: int,
+                 dy_only: bool = False):
     """Grid: column groups of 8 (16 bytes) x row slabs. Each thread owns 8 fixed columns."""
     assert has_z or has_D
+    assert not dy_only or (has_z and not has_D)
     COLS = H * P // 8
     R = rows_per_cta
     NR = Bz * L
     assert NR % R == 0 and R % 4 == 0
     in_specs = [Tile(Bz, L, H, P, bf16)]                    # dout
-    if has_z:
+    if dy_only:
+        in_specs.append(Tile(Bz, L, H, P, bf16))
+    elif has_z:
         in_specs += [Tile(Bz, L, H, P, bf16), Tile(Bz, L, H, P, bf16)]   # z, out_x
     if has_D:
         in_specs += [Tile(Bz, L, H, P, bf16), Tile(H, P, f32)]          # x, dD accumulator
     out_specs = (Tile(Bz, L, H, P, bf16), Tile(Bz, L, H, P, bf16)) if has_z else ()
 
+    if dy_only:
+        out_specs = (Tile(Bz, L, H, P, bf16),)
+
     def body(dout, z, ox, x, dD, dy, dz):
         ptrs = list(ptx.global_ptrs(*[t for t in (dout, z, ox, x, dD, dy, dz) if t is not None]))
         it = iter(ptrs)
         pdo = next(it)
-        pz, pox = (next(it), next(it)) if has_z else (None, None)
+        pz = next(it) if z is not None else None
+        pox = next(it) if ox is not None else None
         px, pdD = (next(it), next(it)) if has_D else (None, None)
-        pdy, pdz = (next(it), next(it)) if has_z else (None, None)
+        pdy = next(it) if dy is not None else None
+        pdz = next(it) if dz is not None else None
 
         col = (sreg(ptx.special.ctaid.x()) << 7) + sreg(ptx.special.tid.x())
         slab = sreg(ptx.special.ctaid.y())
@@ -74,7 +83,13 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
             for u in range(U):
                 for i in range(4):
                     dl, dh = bf16x2_to_f32(vals["do"][u][i])
-                    if has_z:
+                    if dy_only:
+                        zl, zh = bf16x2_to_f32(vals["z"][u][i])
+                        for d_, z_ in ((dl, zl), (dh, zh)):
+                            silu_(sg, z_)
+                            ptx.inst.mul.f32(d_, d_, sg)
+                        ptx.inst.cvt.rn.bf16x2.f32(outy[i], dh, dl)
+                    elif has_z:
                         zl, zh = bf16x2_to_f32(vals["z"][u][i])
                         yl, yh = bf16x2_to_f32(vals["ox"][u][i])
                         res_z = []
@@ -102,8 +117,9 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
                 if has_z:
                     ptx.inst.st.global_.v4.b32(ptx.addr(g["dy"], u * RB) if u else ptx.addr(g["dy"]),
                                                [outy[i] for i in range(4)])
-                    ptx.inst.st.global_.v4.b32(ptx.addr(g["dz"], u * RB) if u else ptx.addr(g["dz"]),
-                                               [outz[i] for i in range(4)])
+                    if not dy_only:
+                        ptx.inst.st.global_.v4.b32(ptx.addr(g["dz"], u * RB) if u else ptx.addr(g["dz"]),
+                                                   [outz[i] for i in range(4)])
             for p in g.values():
                 ptx.inst.add.s64(p, p, U * RB)
         if has_D:
@@ -114,6 +130,8 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
 
     names = ["dout"] + (["z", "out_x"] if has_z else []) + (["x", "dD"] if has_D else []) \
         + (["dy", "dz"] if has_z else [])
+    if dy_only:
+        names = ["dout", "z", "dy"]
     entry = make_entry("dy_bwd", ("dout", "z", "out_x", "x", "dD", "dy", "dz"), names, body)
     return kernel(
         in_specs=tuple(in_specs),

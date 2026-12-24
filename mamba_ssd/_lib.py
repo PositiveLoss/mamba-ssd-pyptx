@@ -290,6 +290,19 @@ def xor_sum(val, masks) -> None:
 DT_PAD = -1e30
 
 
+def pack_activation(t, pad: int):
+    """Contiguous bf16 with zero tail. Only clear the tail, not the entire buffer."""
+    import torch
+
+    if not pad:
+        return t.to(torch.bfloat16).contiguous()
+    length = t.shape[1]
+    out = t.new_empty((t.shape[0], length + pad, *t.shape[2:]), dtype=torch.bfloat16)
+    out[:, :length].copy_(t)
+    out[:, length:].zero_()
+    return out
+
+
 def pad_dt(dt, pad: int, dt_min: float):
     """``dt`` as contiguous f32 padded with ``pad`` positions, and the ``L_valid`` to build the kernels with.
 
