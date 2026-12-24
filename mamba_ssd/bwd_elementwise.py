@@ -26,8 +26,9 @@ THREADS = 128
 
 @cached_build
 def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, rows_per_cta: int,
-                 dy_only: bool = False):
+                 dy_only: bool = False, residual: bool = False):
     """Grid: column groups of 8 (16 bytes) x row slabs. Each thread owns 8 fixed columns."""
+    assert not residual or (has_z and not dy_only and not has_D)
     assert has_z or has_D
     assert not dy_only or (has_z and not has_D)
     COLS = H * P // 8
@@ -46,8 +47,11 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
     if dy_only:
         out_specs = (Tile(Bz, L, H, P, bf16),)
 
-    def body(dout, z, ox, x, dD, dy, dz):
-        ptrs = list(ptx.global_ptrs(*[t for t in (dout, z, ox, x, dD, dy, dz) if t is not None]))
+    if residual:
+        out_specs = (*out_specs, Tile(Bz, L, H, P, bf16))
+
+    def body(dout, z, ox, x, dD, dy, dz, err):
+        ptrs = list(ptx.global_ptrs(*[t for t in (dout, z, ox, x, dD, dy, dz, err) if t is not None]))
         it = iter(ptrs)
         pdo = next(it)
         pz = next(it) if z is not None else None
@@ -56,13 +60,14 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
         pdy = next(it) if dy is not None else None
         pdz = next(it) if dz is not None else None
 
+        perr = next(it) if residual else None
         col = (sreg(ptx.special.ctaid.x()) << 7) + sreg(ptx.special.tid.x())
         slab = sreg(ptx.special.ctaid.y())
         if COLS % THREADS:
             ptx.ret(pred=col >= COLS)
         elem0 = (slab * R) * (H * P) + (col << 3)
         g = {n: gaddr(p, elem0, 2) for n, p in (("do", pdo), ("z", pz), ("ox", pox), ("x", px),
-                                               ("dy", pdy), ("dz", pdz)) if p is not None}
+                                               ("dy", pdy), ("dz", pdz), ("err", perr)) if p is not None}
         acc = reg.array(f32, 8)
         if has_D:
             for i in range(8):
@@ -71,6 +76,7 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
         vals = {n: [reg.array(b32, 4) for _ in range(U)] for n in ("do", "z", "ox", "x") if n in g}
         outy = reg.array(b32, 4)
         outz = reg.array(b32, 4)
+        errv = reg.array(b32, 4)
         sg = reg.scalar(f32)
         t1 = reg.scalar(f32)
         RB = H * P * 2
@@ -110,6 +116,12 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
                             ptx.inst.mov.f32(res_z[-1], t1)
                         ptx.inst.cvt.rn.bf16x2.f32(outz[i], res_z[1], res_z[0])
                         ptx.inst.cvt.rn.bf16x2.f32(outy[i], dh, dl)
+                    if residual:
+                        # Keep the low part of dout * silu(z) for the diagonal-block GEMM.
+                        ql, qh = bf16x2_to_f32(outy[i])
+                        ptx.inst.sub.f32(ql, dl, ql)
+                        ptx.inst.sub.f32(qh, dh, qh)
+                        ptx.inst.cvt.rn.bf16x2.f32(errv[i], qh, ql)
                     if has_D:
                         xl, xh = bf16x2_to_f32(vals["x"][u][i])
                         ptx.inst.fma.rn.f32(acc[2 * i], dl, xl, acc[2 * i])
@@ -117,6 +129,9 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
                 if has_z:
                     ptx.inst.st.global_.v4.b32(ptx.addr(g["dy"], u * RB) if u else ptx.addr(g["dy"]),
                                                [outy[i] for i in range(4)])
+                    if residual:
+                        ptx.inst.st.global_.v4.b32(ptx.addr(g["err"], u * RB) if u else ptx.addr(g["err"]),
+                                                   [errv[i] for i in range(4)])
                     if not dy_only:
                         ptx.inst.st.global_.v4.b32(ptx.addr(g["dz"], u * RB) if u else ptx.addr(g["dz"]),
                                                    [outz[i] for i in range(4)])
@@ -132,7 +147,9 @@ def build_dy_bwd(Bz: int, L: int, H: int, P: int, *, has_z: bool, has_D: bool, r
         + (["dy", "dz"] if has_z else [])
     if dy_only:
         names = ["dout", "z", "dy"]
-    entry = make_entry("dy_bwd", ("dout", "z", "out_x", "x", "dD", "dy", "dz"), names, body)
+    if residual:
+        names.append("err")
+    entry = make_entry("dy_bwd", ("dout", "z", "out_x", "x", "dD", "dy", "dz", "err"), names, body)
     return kernel(
         in_specs=tuple(in_specs),
         out_specs=out_specs,

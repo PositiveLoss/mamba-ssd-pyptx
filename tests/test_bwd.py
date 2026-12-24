@@ -326,3 +326,28 @@ def test_cached_strided_views(length):
 
     for actual, expected in zip(run(True), run(False), strict=True):
         assert rel_err(actual, expected) < 1e-4
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids=ids)
+@pytest.mark.parametrize("scalar", [False, True])
+def test_compensated_dcb(shape, scalar):
+    """The extra product should recover the pre-rounding gate contribution."""
+    b, length, h, p, g, _, q = shape
+    t, _, im, dout, _ = _setup(shape)
+    z = torch.randn(dout.shape, generator=torch.Generator(device="cuda").manual_seed(7),
+                    device="cuda").bfloat16()
+    k = build_dy_bwd(b, length, h, p, has_z=True, has_D=False, rows_per_cta=32, residual=True)
+    dy, _, err = k(dout, z, t["x"])
+    ref_dy = dout.float() * torch.nn.functional.silu(z.float())
+    assert rel_err(dy.float() + err.float(), ref_dy) < 1e-5
+    a, d, cb = im["dA_cumsum"], im["dt"], im["CB"]
+    dd = torch.zeros(h, device="cuda")
+    hs = 2 if (h // g) % 2 == 0 else 1
+    dcb, dda, ddt = torch.zeros_like(cb), torch.zeros_like(a), torch.zeros_like(a)
+    build_dcb_bwd(b, length, h, p, g, q, HS=hs, has_dD=scalar, scalar_D=scalar, residual=True)(
+        dy, t["x"], d, a, cb, dcb, dda, ddt, *([dd] if scalar else []), err)
+    expected = RB.dcb_ref(ref_dy, t["x"], d, a, cb)
+    for result, target in zip((dcb, dda, ddt), expected, strict=True):
+        assert rel_err(result, target) < 3e-5
+    if scalar:
+        assert rel_err(dd, (ref_dy * t["x"].float()).sum((0, 1, 3))) < 3e-5

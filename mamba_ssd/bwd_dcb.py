@@ -42,7 +42,8 @@ THREADS = 128
 
 @cached_build
 def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 1,
-                  has_dD: bool = False, min_ctas: int = 0, scalar_D: bool = False):
+                  has_dD: bool = False, min_ctas: int = 0, scalar_D: bool = False,
+                  residual: bool = False):
     assert not scalar_D or has_dD
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and H % G == 0
     NC = L // Q
@@ -57,7 +58,7 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
     # runtime head loop, so unroll two heads when NPB is odd
     UNR = 1 if NPB % 2 == 0 else (2 if HPS % 2 == 0 else 1)
     stages = 2 if (NPB * UNR) % 2 == 0 else 1
-    SRED = 2 * stages * TILE
+    SRED = (3 if residual else 2) * stages * TILE
     SMEM = SRED + 4 * 64 * 4
 
     in_specs = (Tile(Bz, L, H, P, bf16), Tile(Bz, L, H, P, bf16), Tile(Bz, H, NC, Q, f32),
@@ -68,8 +69,11 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
     elif has_dD:
         in_specs = (*in_specs, Tile(H, P, f32))          # dD accumulator: sum over rows of dy * x
 
-    def body(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD):
-        ptrs = ptx.global_ptrs(*[t for t in (dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD) if t is not None])
+    if residual:
+        in_specs = (*in_specs, Tile(Bz, L, H, P, bf16))
+
+    def body(dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD, err):
+        ptrs = ptx.global_ptrs(*[t for t in (dy, x, dt, dA_cs, CB, dCB, ddA, ddt, dD, err) if t is not None])
         pdy, px, pdt, pcs, pcb, pdcb, pdda, pddt = ptrs[:8]
         pdD = ptrs[8] if dD is not None else None
         bt = sreg(ptx.special.ctaid.x())
@@ -116,6 +120,10 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
         load_x = cp_async_tile(gaddr(px, ((row0 + (jb << 6)) * H + h0) * P, 2), s0 + stages * TILE,
                                rows=64, row_bytes=128, g_row_bytes=H * P * 2, s_stride=S, tid=tid,
                                nthreads=THREADS)
+        if residual:
+            load_err = cp_async_tile(gaddr(ptrs[-1], ((row0 + (ib << 6)) * H + h0) * P, 2),
+                                     s0 + 2 * stages * TILE, rows=64, row_bytes=128, g_row_bytes=H * P * 2,
+                                     s_stride=S, tid=tid, nthreads=THREADS)
         a_lane = (warp << 4) * S + ldsm_lane_offset(lane, S, "a_mk")
         b_lane = ldsm_lane_offset(lane, S, "b_nk")
         a_addr = [s0 + (a_lane + st * TILE) for st in range(stages)]
@@ -186,6 +194,8 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
             off = u_h * P * 2 + pb * 128
             load_dy(off, buf * TILE, pred=p)
             load_x(off, buf * TILE, pred=p)
+            if residual:
+                load_err(off, buf * TILE, pred=p)
             ptx.cp.async_.commit_group()
 
         def head_scalars(u_h: int):
@@ -262,6 +272,8 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                     ptx.cp.async_.wait_group(0)
                 ptx.bar.sync(0)
                 mm.gemm(a_addr[buf], "a_mk", S, b_addr[buf], "b_nk", S, ksteps=4)
+                if residual:
+                    mm.gemm(a_addr[buf] + 2 * stages * TILE, "a_mk", S, b_addr[buf], "b_nk", S, ksteps=4)
                 if scalar_D and pb == NPB - 1:
                     with ptx.if_(diag):
                         ptx.inst.mov.f32(ddv, fimm(0.0))
@@ -293,6 +305,8 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                 if pb == NPB - 1:
                     head_epilogue(u_h)
             # advance every per-head stream by UNR heads
+            if residual:
+                ptx.inst.add.s64(load_err.gptr, load_err.gptr, UNR * P * 2)
             for ptr in (load_dy.gptr, load_x.gptr):
                 ptx.inst.add.s64(ptr, ptr, UNR * P * 2)
             for ptr in (g_ai, g_aj, g_dtj, g_ddA_i, g_col, g_col_t, g_col_dt):
@@ -315,8 +329,9 @@ def build_dcb_bwd(Bz: int, L: int, H: int, P: int, G: int, Q: int, *, HS: int = 
                     ptx.inst.red.global_.add.f32(ptx.addr(g_out, off + 4), dcb[k + 1])
         ptx.ret()
 
-    params = ("dy", "x", "dt", "dA_cs", "CB", "dCB", "ddA", "ddt", "dD")
-    fn = make_entry("dcb_bwd", params, [n for n in params if n != "dD" or has_dD], body)
+    params = ("dy", "x", "dt", "dA_cs", "CB", "dCB", "ddA", "ddt", "dD", "err")
+    keep = dict(dD=has_dD, err=residual)
+    fn = make_entry("dcb_bwd", params, [n for n in params if keep.get(n, True)], body)
 
     return kernel(
         in_specs=in_specs,

@@ -115,6 +115,13 @@ on diagonal tiles. Per-channel D retains its separate row sum. The column term o
 ddA now uses -dt[j] times the corresponding ddt reduction within each tile.
 These identities change fp32 reduction order. Backward results can vary slightly.
 
+For gated full gradients, backward="compensated" keeps a bf16 residual of the
+fp32 gate gradient and includes its product with x in the diagonal-block kernel.
+This targets rounding in dM and costs one extra temporary of size 2*b*L*H*P
+bytes during backward, a second MMA per K tile and extra traffic. The other
+kernels still consume the original rounded dy. This option is not a general
+accuracy guarantee. It is inactive without a gate or on the x-only shortcut.
+
 For full gradients, by default `ssd_bwd.py` recomputes $`\Delta`$, $`a`$, CB and the chunk states with the forward kernels (the forward saves
 only its inputs and, with `z`, the pre-gate output), then runs six backward kernels. The scalar gradients
 ($`dt`$, $`A`$, $`b`$) are accumulated per position as $`\partial a`$ and $`\partial\Delta`$ in two fp32

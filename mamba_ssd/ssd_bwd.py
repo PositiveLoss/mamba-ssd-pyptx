@@ -40,7 +40,7 @@ def _num_sms():
 
 def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None,
                  initial_states=None, out_x=None, dt_softplus=False,
-                 dt_limit=(0.0, float("inf")), *, _saved=None, _x_path=False, _packed=None):
+                 dt_limit=(0.0, float("inf")), *, _saved=None, _x_path=False, _packed=None, _compensate=False):
     """Gradients of ``ssd_forward``'s (out, final_states).
 
     ``out_x`` is the pre-gate output (required when ``z`` is given). Returns a
@@ -87,17 +87,24 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
         CB = build_bmm_chunk(Bz, Lp, G, N, Q, causal=Q > 64)(Cp, Bp)
 
     # For frozen coefficients no dCB, dB, dC, dt chain or incoming states are needed.
+    residual = _compensate and zp is not None and not _x_path
+    err = None
     dz = None
     dy = doutp
     if zp is not None:
         R = next(r for r in (32, 16, 8, 4) if (Bz * Lp) % r == 0)
         dy_only = _x_path and out_x is None
-        k = build_dy_bwd(Bz, Lp, H, P, has_z=True, has_D=False, rows_per_cta=R, dy_only=dy_only)
+        k = build_dy_bwd(Bz, Lp, H, P, has_z=True, has_D=False, rows_per_cta=R, dy_only=dy_only,
+                         residual=residual)
         if dy_only:
             dy = k(doutp, zp)
         else:
             assert out_x is not None, "out_x is required for the z gradient"
-            dy, dz = k(doutp, zp, out_x)
+            gate = k(doutp, zp, out_x)
+            if residual:
+                dy, dz, err = gate
+            else:
+                dy, dz = gate
 
     Dm = None
     if D is not None:
@@ -128,8 +135,9 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
     HPG = H // G
     HS = next((d for d in range(1, HPG + 1) if HPG % d == 0 and tiles * d >= 4 * _num_sms()), HPG)
     dCB = torch.zeros(Bz, NC, G, Q, Q, device=dev)
-    build_dcb_bwd(Bz, Lp, H, P, G, Q, HS=HS, has_dD=dD is not None, scalar_D=scalar_D)(
-        dy, xp, dt_out, dA_cs, CB, dCB, ddA, ddt, *([dD] if dD is not None else []))
+    build_dcb_bwd(Bz, Lp, H, P, G, Q, HS=HS, has_dD=dD is not None, scalar_D=scalar_D, residual=residual)(
+        dy, xp, dt_out, dA_cs, CB, dCB, ddA, ddt, *([dD] if dD is not None else []),
+        *([err] if err is not None else []))
 
     # ---- dx, dC, dB ----
     dx = grad_x(Gn)
