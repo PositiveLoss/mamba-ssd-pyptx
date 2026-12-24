@@ -39,7 +39,7 @@ THREADS = 128
 
 @cached_build
 def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has_D: bool,
-                 stages: int = 1, min_ctas: int = 4):
+                 stages: int = 1, min_ctas: int | None = None):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
     HPG = H // G
@@ -48,9 +48,10 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
     T = Q // 64
     S = smem_stride(64)
     TILE = 64 * S
-    SF = 64 * 4 + 16
     assert stages in (1, 2)
-    SMEM = max(2 * stages * TILE, 2 * TILE, 64 * SF)
+    if min_ctas is None:
+        min_ctas = 5 if Q == 256 and stages == 1 else 4
+    SMEM = 2 * stages * TILE
 
     in_specs = [Tile(Bz, L, H, P, bf16), Tile(Bz, L, G, N, bf16), Tile(Bz, NC, H, P, N, bf16),
                 Tile(Bz, NC, G, Q, Q, f32), Tile(Bz, H, NC, Q, f32), Tile(Bz, H, NC, Q, f32)]
@@ -214,22 +215,21 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
                     ptx.inst.fma.rn.f32(a0, lo, dvf[0], a0)
                     ptx.inst.fma.rn.f32(a1, hi, dvf[1], a1)
             ptx.bar.sync(0)
-        f_addr = s0 + (((warp << 4) + gid) * SF + ((lane & 3) << 3))
+        # Round before the SMEM transpose. The epilogue only copies these values.
+        f_addr = s0 + (((warp << 4) + gid) * S + ((lane & 3) << 2))
+        pk = reg.scalar(b32)
         for nf in range(8):
             for half in range(2):
-                off = half * 8 * SF + nf * 32
-                ptx.inst.st.shared.v2.f32(ptx.addr(f_addr, off) if off else ptx.addr(f_addr),
-                                          [mm.acc[4 * nf + 2 * half], mm.acc[4 * nf + 2 * half + 1]])
+                k = 4 * nf + 2 * half
+                off = half * 8 * S + nf * 16
+                ptx.inst.cvt.rn.bf16x2.f32(pk, mm.acc[k + 1], mm.acc[k])
+                ptx.inst.st.shared.b32(ptx.addr(f_addr, off) if off else ptx.addr(f_addr), pk)
         ptx.bar.sync(0)
-        r_addr = s0 + (e_row * SF + (e_ch << 5))
-        y = reg.array(f32, 8)
+        r_addr = s0 + (e_row * S + (e_ch << 4))
         pko = reg.array(b32, 4)
         for pss in range(4):
-            so = pss * 16 * SF
-            ptx.inst.ld.shared.v4.f32([y[i] for i in range(4)], ptx.addr(r_addr, so) if so else ptx.addr(r_addr))
-            ptx.inst.ld.shared.v4.f32([y[4 + i] for i in range(4)], ptx.addr(r_addr, so + 16))
-            for i in range(4):
-                ptx.inst.cvt.rn.bf16x2.f32(pko[i], y[2 * i + 1], y[2 * i])
+            so = pss * 16 * S
+            ptx.inst.ld.shared.v4.b32([pko[i] for i in range(4)], ptx.addr(r_addr, so) if so else ptx.addr(r_addr))
             go = pss * e_pass
             ptx.inst.st.global_.v4.b32(ptx.addr(g_dx, go) if go else ptx.addr(g_dx), [pko[i] for i in range(4)])
         ptx.ret()

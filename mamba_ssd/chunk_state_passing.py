@@ -50,14 +50,15 @@ def build_chunk_state_passing(Bz: int, L: int, H: int, P: int, G: int, N: int, Q
                               has_init: bool):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
+    # Adjacent N tiles of the same head reuse x.
+    # Keep heads on grid.x for single tiles and very wide grids.
+    tile_first = N > 64 and H <= 65535
     HPG = H // G
     NB = N // 64
     S = smem_stride(64)                      # 144-byte padded rows
     TILE = Q * S
-    # x tile(s) | scaled B tile | 64x64 bf16 staging tile. The x tile is
-    # double-buffered (next chunk's copy overlaps this chunk's GEMM) when
-    # that fits the 99 KB per-block limit of sm_8x.
-    XB = 2 if 3 * TILE + 64 * S <= 99 * 1024 else 1
+    # At Q=128 a single x buffer leaves space for a second CTA on sm_86.
+    XB = 1 if Q == 128 and tile_first else (2 if 3 * TILE + 64 * S <= 99 * 1024 else 1)
     SX, SB = 0, XB * TILE
     SP = SB + TILE
     SMEM = SP + 64 * S
@@ -75,8 +76,8 @@ def build_chunk_state_passing(Bz: int, L: int, H: int, P: int, G: int, N: int, Q
         pinit = ptrs[4] if init is not None else None
         pprev, pfin = ptrs[-2:]
 
-        h = sreg(ptx.special.ctaid.x())          # heads fastest: B tiles shared in L2
-        bx = sreg(ptx.special.ctaid.y())         # pb * NB + nb
+        h = sreg(ptx.special.ctaid.y() if tile_first else ptx.special.ctaid.x())
+        bx = sreg(ptx.special.ctaid.x() if tile_first else ptx.special.ctaid.y())
         b = sreg(ptx.special.ctaid.z())
         tid = sreg(ptx.special.tid.x())
         warp = tid >> 5
@@ -234,7 +235,7 @@ def build_chunk_state_passing(Bz: int, L: int, H: int, P: int, G: int, N: int, Q
     return kernel(
         in_specs=tuple(in_specs),
         out_specs=(Tile(Bz, NC, H, P, N, bf16), Tile(Bz, H, P, N, f32)),
-        grid=(H, (P // 64) * NB, Bz),
+        grid=((P // 64) * NB, H, Bz) if tile_first else (H, (P // 64) * NB, Bz),
         block=(THREADS, 1, 1),
         arch="auto",
         smem=SMEM,

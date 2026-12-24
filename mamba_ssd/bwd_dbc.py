@@ -42,7 +42,7 @@ THREADS = 128
 
 @cached_build
 def build_dbc_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, mode: str,
-                  min_ctas: int = 0):
+                  min_ctas: int = 2):
     assert mode in ("B", "C")
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q

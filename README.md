@@ -96,7 +96,33 @@ in sequence length and almost all of it runs as `mma.sync` GEMMs.
 
 ## Backward kernels
 
-`ssd_bwd.py` recomputes $`\Delta`$, $`a`$, CB and the chunk states with the forward kernels (the forward saves
+With `save_intermediates=True`, PyPTX autograd retains processed dt, cumulative decay, incoming
+states and the unfused CB matrix until backward. This skips three launches (two with `fuse_cb=True`).
+For batch b, padded length L, chunk size Q and dimensions H, P, G, N, additional live storage is
+`8*b*L*H + 2*b*(L/Q)*H*P*N + 4*b*L*G*Q` bytes. Omit the last term with fused CB.
+If x, z, B or C require padding or a contiguous copy, the cache also keeps those
+packed bf16 activations. For all four together that adds up to 4*b*L*(H*P + G*N) bytes.
+With multiple layers these activations can accumulate before backward.
+
+When only x (or x and z) requires gradients, the Python autograd path skips the
+incoming states in backward and omits the dCB, dB, dC and dt kernels. With frozen z,
+it also skips the pre-gate output and dz. This is decided by requires_grad on the
+actual SSD inputs, even when torch.autograd.grad later requests a subset. Frozen
+model weights alone do not guarantee this case.
+
+For a scalar skip coefficient per head, dD is the trace of the existing dy @ x.T
+on diagonal tiles. Per-channel D retains its separate row sum. The column term of
+ddA now uses -dt[j] times the corresponding ddt reduction within each tile.
+These identities change fp32 reduction order. Backward results can vary slightly.
+
+For gated full gradients, backward="compensated" keeps a bf16 residual of the
+fp32 gate gradient and includes its product with x in the diagonal-block kernel.
+This targets rounding in dM and costs one extra temporary of size 2*b*L*H*P
+bytes during backward, a second MMA per K tile and extra traffic. The other
+kernels still consume the original rounded dy. This option is not a general
+accuracy guarantee. It is inactive without a gate or on the x-only shortcut.
+
+For full gradients, by default `ssd_bwd.py` recomputes $`\Delta`$, $`a`$, CB and the chunk states with the forward kernels (the forward saves
 only its inputs and, with `z`, the pre-gate output), then runs six backward kernels. The scalar gradients
 ($`dt`$, $`A`$, $`b`$) are accumulated per position as $`\partial a`$ and $`\partial\Delta`$ in two fp32
 buffers (`red.global.add`) and resolved at the end.
