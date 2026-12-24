@@ -43,12 +43,15 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
     """``nt``: n-width of a CTA's state tile (32 doubles the CTAs but re-reads dy more;
     slower on the shapes measured). ``xb``: dy buffers; ``min_ctas``: ptxas occupancy hint.
 
-    Defaults (RTX 3090): for Q >= 128 a single dy buffer and 2 CTAs/SM (the kernel is
+    Original defaults (RTX 3090): for Q >= 128 a single dy buffer and 2 CTAs/SM (the kernel is
     latency-bound and one 64 KB CTA per SM left it idle: 180 -> 161 us at B4 L2048 H32
     N128 Q128). At Q = 64 the double-buffered single-CTA layout stays faster.
     """
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
+    # Adjacent N tiles of the same head reuse dy.
+    # Keep heads on grid.x for single tiles and very wide grids.
+    tile_first = N > 64 and H <= 65535
     HPG = H // G
     assert nt in (32, 64) and N % nt == 0
     NT = nt                                  # n-width of a CTA's state tile
@@ -84,8 +87,8 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
         pdf = ptrs[4] if dfinal is not None else None
         pdda, pGn, pdinit = ptrs[-3:]
 
-        h = sreg(ptx.special.ctaid.x())
-        bx = sreg(ptx.special.ctaid.y())
+        h = sreg(ptx.special.ctaid.y() if tile_first else ptx.special.ctaid.x())
+        bx = sreg(ptx.special.ctaid.x() if tile_first else ptx.special.ctaid.y())
         b = sreg(ptx.special.ctaid.z())
         tid = sreg(ptx.special.tid.x())
         warp = tid >> 5
@@ -257,7 +260,7 @@ def build_state_passing_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: 
     return kernel(
         in_specs=tuple(in_specs),
         out_specs=(Tile(Bz, NC, H, P, N, bf16), Tile(Bz, H, P, N, f32)),
-        grid=(H, (P // 64) * NB, Bz),
+        grid=((P // 64) * NB, H, Bz) if tile_first else (H, (P // 64) * NB, Bz),
         block=(THREADS, 1, 1),
         arch="auto",
         smem=SMEM,

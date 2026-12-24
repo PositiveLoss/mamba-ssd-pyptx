@@ -8,7 +8,8 @@ bmm_chunk is skipped.
 
 Backward: :func:`mamba_ssd.ssd_bwd.ssd_backward` runs the pyptx
 backward kernels (``bwd_*.py``) after recomputing dt, CB and the chunk
-states; the forward saves its inputs and, with ``z``, the pre-gate output.
+states by default. With ``save_intermediates=True``, autograd retains these
+values from forward. Both modes save the pre-gate output when using ``z``.
 ``backward="reference"`` differentiates the fp32 PyTorch reference instead.
 """
 from __future__ import annotations
@@ -141,15 +142,14 @@ def ssd_forward(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_si
         extra.append(Dm.contiguous())
     if zp is not None:
         extra.append(zp)
-    # out_x (the pre-gate output) is only materialized when asked for: the
-    # backward pass here recomputes instead of reading it.
+    # Only the gated backward needs out_x.
     k5 = build_chunk_scan(Bz, Lp, H, P, G, N, Q, has_D=D is not None, has_z=z is not None,
                           fuse_cb=fuse_cb, store_out_x=return_intermediates)
     if fuse_cb:
         CB = None
         res = k5(Bp, xp, dt_out, dA_cs, Cp, prev, *extra)
     else:
-        CB = build_bmm_chunk(Bz, Lp, G, N, Q)(Cp, Bp)
+        CB = build_bmm_chunk(Bz, Lp, G, N, Q, causal=not return_intermediates and Q > 64)(Cp, Bp)
         res = k5(CB, xp, dt_out, dA_cs, Cp, prev, *extra)
     out, out_x = (res if (z is not None and return_intermediates) else (res, None))
     if pad:
@@ -165,23 +165,28 @@ def ssd_forward(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_si
 class _SSDFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, dt, A, B, C, D, z, dt_bias, initial_states, chunk_size, dt_softplus,
-                dt_limit, fuse_cb, backward):
+                dt_limit, fuse_cb, backward, save_intermediates):
         kw: dict[str, Any] = dict(D=D, z=z, dt_bias=dt_bias, initial_states=initial_states,
                                   dt_softplus=dt_softplus, dt_limit=dt_limit, fuse_cb=fuse_cb)
+        if backward == "pyptx":
+            # The kernels handle missing output gradients, including final-only losses.
+            ctx.set_materialize_grads(False)
         out_x = None
-        if z is not None and backward == "pyptx" and any(ctx.needs_input_grad[:9]):
-            # the pyptx backward needs the pre-gate output for dz
+        cache: tuple[Any, ...] = (None, None, None, None)
+        if (z is not None or save_intermediates) and backward == "pyptx" and any(ctx.needs_input_grad[:9]):
             out, final, im = ssd_forward(x, dt, A, B, C, chunk_size, **kw, return_intermediates=True)
             out_x = im["out_x"]
+            if save_intermediates:
+                cache = (im["dt"], im["dA_cumsum"], im["CB"], im["states"])
         else:
             out, final = ssd_forward(x, dt, A, B, C, chunk_size, **kw)
-        ctx.save_for_backward(x, dt, A, B, C, D, z, dt_bias, initial_states, out_x)
+        ctx.save_for_backward(x, dt, A, B, C, D, z, dt_bias, initial_states, out_x, *cache)
         ctx.cfg = (chunk_size, dt_softplus, dt_limit, backward)
         return out, final
 
     @staticmethod
     def backward(ctx, dout, dfinal):  # pyright: ignore[reportIncompatibleMethodOverride]
-        *saved, out_x = ctx.saved_tensors
+        *saved, out_x, dt_out, dA_cs, CB, prev = ctx.saved_tensors
         chunk_size, dt_softplus, dt_limit, backward = ctx.cfg
         names = ("x", "dt", "A", "B", "C", "D", "z", "dt_bias", "initial_states")
         if backward == "pyptx":
@@ -189,9 +194,9 @@ class _SSDFunction(torch.autograd.Function):
             x, dt, A, B, C, D, z, dt_bias, init = saved
             g = ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=D, z=z, dt_bias=dt_bias,
                              initial_states=init, out_x=out_x, dt_softplus=dt_softplus,
-                             dt_limit=dt_limit)
+                             dt_limit=dt_limit, _saved=None if prev is None else (dt_out, dA_cs, CB, prev))
             res = [g[n] if ctx.needs_input_grad[i] else None for i, n in enumerate(names)]
-            return (*res, None, None, None, None, None)
+            return (*res, None, None, None, None, None, None)
         # backward == "reference": autograd through the fp32 PyTorch reference
         from .reference import ssd_ref
         with torch.enable_grad():
@@ -209,7 +214,7 @@ class _SSDFunction(torch.autograd.Function):
         it = iter(grads)
         res = [next(it) if (t is not None and t.requires_grad) else None for t in leaves]
         res = [g.to(t.dtype) if g is not None else None for g, t in zip(res, saved, strict=True)]
-        return (*res, None, None, None, None, None)
+        return (*res, None, None, None, None, None, None)
 
 
 @overload
@@ -217,26 +222,34 @@ def mamba_chunk_scan_combined(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Te
                               D: Tensor | None = ..., z: Tensor | None = ..., dt_bias: Tensor | None = ...,
                               initial_states: Tensor | None = ..., dt_softplus: bool = ...,
                               dt_limit: tuple[float, float] = ..., return_final_states: Literal[False] = ...,
-                              fuse_cb: bool = ..., backward: str = ...) -> Tensor: ...
+                              fuse_cb: bool = ..., backward: str = ...,
+                              save_intermediates: bool = ...) -> Tensor: ...
 @overload
 def mamba_chunk_scan_combined(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
                               D: Tensor | None = ..., z: Tensor | None = ..., dt_bias: Tensor | None = ...,
                               initial_states: Tensor | None = ..., dt_softplus: bool = ...,
                               dt_limit: tuple[float, float] = ..., *, return_final_states: Literal[True],
-                              fuse_cb: bool = ..., backward: str = ...) -> tuple[Tensor, Tensor]: ...
+                              fuse_cb: bool = ..., backward: str = ...,
+                              save_intermediates: bool = ...) -> tuple[Tensor, Tensor]: ...
 def mamba_chunk_scan_combined(x: Tensor, dt: Tensor, A: Tensor, B: Tensor, C: Tensor, chunk_size: int,
                               D: Tensor | None = None, z: Tensor | None = None, dt_bias: Tensor | None = None,
                               initial_states: Tensor | None = None, dt_softplus: bool = False,
                               dt_limit: tuple[float, float] = (0.0, float("inf")),
                               return_final_states: bool = False, fuse_cb: bool = False,
-                              backward: str = "pyptx") -> Tensor | tuple[Tensor, Tensor]:
+                              backward: str = "pyptx",
+                              save_intermediates: bool = False) -> Tensor | tuple[Tensor, Tensor]:
     """Drop-in for ``mamba_ssm``'s function of the same name (no seq_idx / cu_seqlens).
 
     ``backward="pyptx"`` (default) runs the pyptx backward kernels;
+    ``save_intermediates=True`` retains dt, prefix sums, incoming states and
+    unfused CB for pyptx backward. This trades activation memory for speed.
     ``backward="reference"`` differentiates the fp32 PyTorch reference instead.
     """
     if backward not in ("pyptx", "reference"):
         raise ValueError("backward must be 'pyptx' or 'reference'")
-    out, final = _SSDFunction.apply(x, dt, A, B, C, D, z, dt_bias, initial_states, chunk_size,
-                                    dt_softplus, tuple(dt_limit), fuse_cb, backward)
+    result = _SSDFunction.apply(x, dt, A, B, C, D, z, dt_bias, initial_states, chunk_size,
+                                dt_softplus, tuple(dt_limit), fuse_cb, backward,
+                                save_intermediates and torch.is_grad_enabled())
+    assert result is not None
+    out, final = result
     return (out, final) if return_final_states else out

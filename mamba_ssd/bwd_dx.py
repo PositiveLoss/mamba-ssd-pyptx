@@ -39,7 +39,7 @@ THREADS = 128
 
 @cached_build
 def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has_D: bool,
-                 stages: int = 1, min_ctas: int = 4):
+                 stages: int = 1, min_ctas: int | None = None):
     assert Q % 64 == 0 and L % Q == 0 and P % 64 == 0 and N % 64 == 0 and H % G == 0
     NC = L // Q
     HPG = H // G
@@ -50,6 +50,8 @@ def build_dx_bwd(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *, has
     TILE = 64 * S
     SF = 64 * 4 + 16
     assert stages in (1, 2)
+    if min_ctas is None:
+        min_ctas = 5 if Q == 256 and stages == 1 else 4
     SMEM = max(2 * stages * TILE, 2 * TILE, 64 * SF)
 
     in_specs = [Tile(Bz, L, H, P, bf16), Tile(Bz, L, G, N, bf16), Tile(Bz, NC, H, P, N, bf16),

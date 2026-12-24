@@ -1,6 +1,6 @@
 """SSD backward pass assembled from the pyptx backward kernels.
 
-Recompute (forward kernels): dt / dA_cumsum, CB = C @ B^T, the states entering
+Reuse saved tensors or recompute (forward kernels): dt / dA_cumsum, CB = C @ B^T, the states entering
 each chunk. Then:
 
     dy, dz       bwd_elementwise.build_dy_bwd        (only with z; otherwise dy = dout)
@@ -41,7 +41,7 @@ def _num_sms():
 
 def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bias=None,
                  initial_states=None, out_x=None, dt_softplus=False,
-                 dt_limit=(0.0, float("inf"))):
+                 dt_limit=(0.0, float("inf")), *, _saved=None):
     """Gradients of ``ssd_forward``'s (out, final_states).
 
     ``out_x`` is the pre-gate output (required when ``z`` is given). Returns a
@@ -71,14 +71,18 @@ def ssd_backward(dout, dfinal, x, dt, A, B, C, chunk_size, D=None, z=None, dt_bi
     doutp = prep(dout, torch.bfloat16)
     bias = dt_bias.float().contiguous() if dt_bias is not None else None
 
-    # ---- recompute ----
-    k1 = build_chunk_cumsum(Bz, Lp, H, Q, has_bias=bias is not None, softplus=bool(dt_softplus),
-                            dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L_valid)
-    dt_out, dA_cs = k1(dtp, A32, *([bias] if bias is not None else []))
-    CB = build_bmm_chunk(Bz, Lp, G, N, Q)(Cp, Bp)
-    init = initial_states.float().contiguous() if initial_states is not None else None
-    prev, _ = build_chunk_state_passing(Bz, Lp, H, P, G, N, Q, has_init=init is not None)(
-        Bp, xp, dt_out, dA_cs, *([init] if init is not None else []))
+    if _saved is None:
+        k1 = build_chunk_cumsum(Bz, Lp, H, Q, has_bias=bias is not None, softplus=bool(dt_softplus),
+                                dt_min=float(dt_limit[0]), dt_max=float(dt_limit[1]), L_valid=L_valid)
+        dt_out, dA_cs = k1(dtp, A32, *([bias] if bias is not None else []))
+        init = initial_states.float().contiguous() if initial_states is not None else None
+        prev, _ = build_chunk_state_passing(Bz, Lp, H, P, G, N, Q, has_init=init is not None)(
+            Bp, xp, dt_out, dA_cs, *([init] if init is not None else []))
+        CB = None
+    else:
+        dt_out, dA_cs, CB, prev = _saved
+    if CB is None:  # no cache, or forward fused CB into chunk_scan
+        CB = build_bmm_chunk(Bz, Lp, G, N, Q, causal=Q > 64)(Cp, Bp)
 
     ddA = torch.zeros(Bz, H, NC, Q, device=dev)
     ddt = torch.zeros_like(ddA)

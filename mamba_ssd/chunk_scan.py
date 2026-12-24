@@ -66,13 +66,13 @@ def build_chunk_scan(Bz: int, L: int, H: int, P: int, G: int, N: int, Q: int, *,
     S = smem_stride(64)                       # 144-byte rows for every 64-wide tile
     TILE = 64 * S
     # stage s of the A ring at s * TILE, B ring at (2 + s) * TILE
-    # Defaults (tuned on an RTX 3090): the unfused kernel is occupancy-bound, so
-    # it runs single-buffered (18 KB SMEM) with ptxas asked for 5 CTAs/SM; the
+    # Defaults (retuned on an RTX 3060): the unfused kernel is occupancy-bound, so
+    # it runs single-buffered (18 KB SMEM) with ptxas asked for 4 CTAs/SM; the
     # fused kernel needs ~156 registers and keeps the 2-stage ring.
     if stages is None:
         stages = 2 if fuse_cb else 1
     if min_ctas is None:
-        min_ctas = 0 if fuse_cb else 5
+        min_ctas = 0 if fuse_cb else 4
     assert stages in (1, 2) and not (fuse_cb and stages != 2)
     SMEM = 2 * stages * TILE
     SN = smem_stride(N)
