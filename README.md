@@ -146,26 +146,40 @@ against its piece, and the assembled gradients against autograd through `ssd_ref
 
 ## Performance
 
-RTX 3090, with `D`, `z` and `dt_bias`, times in ms (`benchmarks/bench_ssd.py`, `benchmarks/bench_bwd.py`).
+With `D`, `z` and `dt_bias`, times in ms (`benchmarks/bench_ssd.py`, `benchmarks/bench_bwd.py`).
 B = batch, L = seqlen, H = heads, P = headdim, N = dstate, Q = chunk size.
+
+- **RTX 3090** (sm_86, 936 GB/s).
+- **RTX 5070 Laptop** (sm_120, 8 GB GDDR7, 384 GB/s, 50 W): torch 2.16 / CUDA 13.2, Triton 3.9. The card
+  holds its 50 W power cap under load, so the SM clock varies from about 0.9 to 1.65 GHz. Each time is the median
+  of three runs, each the median of 25 trials × 10 iterations. Times are about 2.5× the 3090's, roughly
+  the bandwidth ratio.
 
 **Forward**
 
-| config | pyptx | pyptx + `fuse_cb` | Triton (mamba_ssm) | speedup |
-| --- | ---: | ---: | ---: | ---: |
-| B4 L2048 H32 P64 N128 Q64 | **0.390** | 0.413 | 0.939 | 2.4× |
-| B4 L2048 H32 P64 N128 Q128 | **0.347** | 0.451 | 0.718 | 2.1× |
-| B2 L4096 H32 P64 N128 Q256 | **0.426** | 0.564 | 0.664 | 1.6× |
-| B8 L1024 H24 P64 N64 Q64 | 0.232 | **0.219** | 0.469 | 2.1× |
+| GPU | config | pyptx | pyptx + `fuse_cb` | Triton (mamba_ssm) | speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3090 | B4 L2048 H32 P64 N128 Q64 | **0.390** | 0.413 | 0.939 | 2.4× |
+| 3090 | B4 L2048 H32 P64 N128 Q128 | **0.347** | 0.451 | 0.718 | 2.1× |
+| 3090 | B2 L4096 H32 P64 N128 Q256 | **0.426** | 0.564 | 0.664 | 1.6× |
+| 3090 | B8 L1024 H24 P64 N64 Q64 | 0.232 | **0.219** | 0.469 | 2.1× |
+| 5070 Laptop | B4 L2048 H32 P64 N128 Q64 | 1.109 | **1.064** | 2.604 | 2.4× |
+| 5070 Laptop | B4 L2048 H32 P64 N128 Q128 | **1.234** | 1.349 | 1.778 | 1.4× |
+| 5070 Laptop | B2 L4096 H32 P64 N128 Q256 | **1.333** | 1.579 | 1.677 | 1.3× |
+| 5070 Laptop | B8 L1024 H24 P64 N64 Q64 | 0.709 | **0.702** | 1.157 | 1.6× |
 
 **Backward and training step**
 
-| config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd | speedup (fwd+bwd) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 | 2.0× |
-| B4 L2048 H32 P64 N128 Q128 | **1.14** | 2.06 | **1.81** | 3.04 | 1.7× |
-| B2 L4096 H32 P64 N128 Q256 | **1.29** | 2.06 | **2.01** | 2.94 | 1.5× |
-| B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.08 | **1.23** | 2.70 | 2.2× |
+| GPU | config | pyptx bwd | Triton bwd | pyptx fwd+bwd | Triton fwd+bwd | speedup (fwd+bwd) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3090 | B4 L2048 H32 P64 N128 Q64 | **1.24** | 2.64 | **1.94** | 3.84 | 2.0× |
+| 3090 | B4 L2048 H32 P64 N128 Q128 | **1.14** | 2.06 | **1.81** | 3.04 | 1.7× |
+| 3090 | B2 L4096 H32 P64 N128 Q256 | **1.29** | 2.06 | **2.01** | 2.94 | 1.5× |
+| 3090 | B8 L1024 H24 P64 N64 Q64 | **0.78** | 2.08 | **1.23** | 2.70 | 2.2× |
+| 5070 Laptop | B4 L2048 H32 P64 N128 Q64 | **3.74** | 6.98 | **5.78** | 9.93 | 1.7× |
+| 5070 Laptop | B4 L2048 H32 P64 N128 Q128 | **3.49** | 5.46 | **5.57** | 7.96 | 1.4× |
+| 5070 Laptop | B2 L4096 H32 P64 N128 Q256 | **3.44** | 5.17 | **5.79** | 7.48 | 1.3× |
+| 5070 Laptop | B8 L1024 H24 P64 N64 Q64 | **2.34** | 3.68 | **3.39** | 5.21 | 1.5× |
 
 <details>
 <summary><b>What made it fast</b> (optimization notes)</summary>
